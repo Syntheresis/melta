@@ -585,104 +585,90 @@ func TestConfigurationFailedReloadLeavesClocksUnchanged(t *testing.T) {
 	})
 }
 
-// TestConfigurationSetupWarningsLifecycle pins the setup group's retained
-// rules and its refresh at the shared publication path: the disconnected
-// state reports no_provider and the primary model's unavailability, the
-// connected state clears them, a catalog warning appears and clears, and the
-// unfiltered read orders the actual stored groups lexically.
-func TestConfigurationSetupWarningsLifecycle(t *testing.T) {
+// TestConfigurationCatalogWarningsLifecycle pins the catalog group's refresh
+// at the shared publication path: a disconnected document publishes no
+// warning, a broken provider publishes exactly its catalog warning with one
+// runtime-scoped hint at the advanced revision, an identical reload publishes
+// none, and a fixed document clears the group with its own hint.
+func TestConfigurationCatalogWarningsLifecycle(t *testing.T) {
 	eachPrepStoreOnce(t, func(t *testing.T, store harness.Storage) {
 		e := newOwnerEnv(t)
 		disconnectedDoc := `{"model":"prov/m","providers":{"prov":{"transport":{"base_url":"https://prov.test/v1","api_key_env":"UNSET_SETUP_KEY"},"discovery":false,"models":{"m":{"context_window":4096}}}}}`
-		definitions := `{"primary":{"model":"prov/m"}}`
-		r, _ := openConfigurationRuntimeWithEnv(t, store, e, disconnectedDoc, definitions)
+		r, _ := openConfigurationRuntimeWithEnv(t, store, e, disconnectedDoc, "")
 		defer closeProjectionRuntime(r)
-		setupSub, err := r.Subscribe(64)
+		sub, err := r.Subscribe(64)
 		testassert.NoError(t, err)
-		t.Cleanup(setupSub.Close)
+		t.Cleanup(sub.Close)
 
-		// Disconnected: no_provider plus the primary model's unavailability.
-		snap, err := r.GetWarnings(context.Background(), testCaller(r))
+		// The disconnected document publishes no warning group at all; this
+		// read supplies the first previous revision.
+		initial, err := r.GetWarnings(context.Background(), testCaller(r))
 		testassert.NoError(t, err)
-		var setupKinds []string
-		for _, warning := range snap.Warnings {
-			if warning.Source == "runtime:setup" {
-				setupKinds = append(setupKinds, warning.Kind)
+		testassert.Require(t, slices.Equal(warningBodies(initial.Warnings), []string{}), "initial warnings = %v, want none", warningBodies(initial.Warnings))
+
+		// reload applies one written document and asserts the complete global
+		// set, the configuration event, the optional runtime-scoped warning
+		// event, and the revision transition over previous.
+		reload := func(want []string, wantWarning bool, previous string) string {
+			t.Helper()
+			{
+				_, err := r.Reload(context.Background(), testCaller(r))
+				testassert.NoError(t, err)
 			}
+			configEvent, ok := nextEvent(t, sub)
+			if !ok || eventKind(t, configEvent) != "configuration_changed" {
+				t.Fatalf("reload's configuration event = %s (ok=%v)", eventJSON(t, configEvent), ok)
+			}
+			var eventRevision string
+			if wantWarning {
+				warningEvent, ok := nextEvent(t, sub)
+				if !ok || eventKind(t, warningEvent) != "warning_changed" {
+					t.Fatalf("reload's warning event = %s (ok=%v), want the required warning hint after the configuration event", eventJSON(t, warningEvent), ok)
+				}
+				body, err := warningEvent.AsWarningChangedEvent()
+				testassert.NoError(t, err)
+				testassert.Require(t, scopeKind(t, body.Scope) == "runtime", "reload's warning scope = %+v, want the runtime scope", body.Scope)
+				eventRevision = body.WarningsRevision.Revision
+			} else {
+				assertNoEvent(t, sub)
+			}
+			snapshot, err := r.GetWarnings(context.Background(), testCaller(r))
+			testassert.NoError(t, err)
+			testassert.Require(t, slices.Equal(warningBodies(snapshot.Warnings), want), "reload warnings = %v, want exactly %v", warningBodies(snapshot.Warnings), want)
+			current, err := strconv.ParseUint(snapshot.WarningsRevision.Revision, 10, 64)
+			testassert.Require(t, err == nil, "warning revision = %q, want a decimal integer", snapshot.WarningsRevision.Revision)
+			before, err := strconv.ParseUint(previous, 10, 64)
+			testassert.Require(t, err == nil, "previous warning revision = %q, want a decimal integer", previous)
+			if wantWarning {
+				testassert.Require(t, current > before, "warning revision = %q, want an advance over %q", snapshot.WarningsRevision.Revision, previous)
+				testassert.Equal(t, snapshot.WarningsRevision.Revision, eventRevision)
+			} else {
+				testassert.Equal(t, snapshot.WarningsRevision.Revision, previous)
+			}
+			return snapshot.WarningsRevision.Revision
 		}
-		testassert.Require(t, len(setupKinds) == 2 && setupKinds[0] == "setup_no_provider" && setupKinds[1] == "setup_model_unavailable", "setup warnings = %v, want no_provider then model_unavailable", setupKinds)
 
-		// Connect (the managed key writes through the retained path) and
-		// reload: the setup warnings clear and the publication carries its
-		// warning hint — one configuration event then one runtime-scoped
-		// warning event with the advanced revision.
+		// Setting the managed key and reloading changes no warning: one
+		// configuration event, no warning hint, and the revision stays put.
 		testassert.NoError(t, r.managedEnvForTest().TrySet("UNSET_SETUP_KEY", "setup-secret"))
-		{
-			_, err := r.Reload(context.Background(), testCaller(r))
-			testassert.NoError(t, err)
-		}
-		clearingConfig, ok := nextEvent(t, setupSub)
-		if !ok || eventKind(t, clearingConfig) != "configuration_changed" {
-			t.Fatalf("clearing reload's configuration event = %s (ok=%v)", eventJSON(t, clearingConfig), ok)
-		}
-		clearingWarning, ok := nextEvent(t, setupSub)
-		if !ok || eventKind(t, clearingWarning) != "warning_changed" {
-			t.Fatalf("clearing reload's warning event = %s (ok=%v), want the required warning hint after the configuration event", eventJSON(t, clearingWarning), ok)
-		}
-		clearingBody, err := clearingWarning.AsWarningChangedEvent()
-		testassert.NoError(t, err)
-		testassert.Require(t, scopeKind(t, clearingBody.Scope) == "runtime", "clearing reload's warning scope = %+v, want the runtime scope", clearingBody.Scope)
-		clear, err := r.GetWarnings(context.Background(), testCaller(r))
-		testassert.NoError(t, err)
-		for _, warning := range clear.Warnings {
-			testassert.Require(t, warning.Source != "runtime:setup", "setup warning survived the connected reload: %+v", warning)
-		}
-		revision, err := strconv.ParseUint(clear.WarningsRevision.Revision, 10, 64)
-		testassert.Require(t, err == nil && revision != 0, "warning revision after the clearing reload = %v, want an advanced nonzero counter", clear.WarningsRevision.Revision)
+		previousRevision := reload(nil, false, initial.WarningsRevision.Revision)
 
-		testassert.Equal(t, clearingBody.WarningsRevision.Revision, clear.WarningsRevision.Revision)
-
-		// Idempotent reports advance nothing: reload again with no change —
-		// exactly one configuration event and NO warning hint.
-		{
-			_, err := r.Reload(context.Background(), testCaller(r))
-			testassert.NoError(t, err)
-		}
-		idempotentConfig, ok := nextEvent(t, setupSub)
-		if !ok || eventKind(t, idempotentConfig) != "configuration_changed" {
-			t.Fatalf("unchanged reload's configuration event = %s (ok=%v)", eventJSON(t, idempotentConfig), ok)
-		}
-		assertNoEvent(t, setupSub)
-		idempotent, err := r.GetWarnings(context.Background(), testCaller(r))
-		testassert.NoError(t, err)
-		testassert.Equal(t, idempotent.WarningsRevision.Revision, clear.WarningsRevision.Revision)
-
-		// A catalog warning rides the published candidate; reads enumerate
-		// the actual stored groups deterministically — global groups ordered
-		// lexically by source, never a fixed source list — and the broken
-		// provider also restores the setup group.
+		// A broken provider publishes exactly its catalog warning with one
+		// configuration event then one runtime-scoped warning event whose
+		// revision equals the read's advanced revision.
 		brokenDoc := strings.Replace(disconnectedDoc, `"base_url":"https://prov.test/v1"`, `"base_url":""`, 1)
 		writeServiceFile(t, e.configPath, brokenDoc)
-		writeAgentDefinitions(t, e.configPath, definitions)
-		{
-			_, err := r.Reload(context.Background(), testCaller(r))
-			testassert.NoError(t, err)
-		}
-		broken, err := r.GetWarnings(context.Background(), testCaller(r))
-		testassert.NoError(t, err)
-		var sources []string
-		var catalogSeen, setupSeen bool
-		for _, warning := range broken.Warnings {
-			sources = append(sources, string(warning.Source))
-			switch warning.Source {
-			case "runtime:catalog":
-				catalogSeen = true
-			case "runtime:setup":
-				setupSeen = true
-			}
-		}
-		testassert.Require(t, slices.IsSorted(sources) && len(sources) >= 2 && sources[0] == "runtime:catalog", "broken-reload warning order = %v, want lexical global groups", sources)
-		testassert.Require(t, catalogSeen && setupSeen, "broken-reload warnings = %+v, want both the catalog and setup groups", broken.Warnings)
+		wantBroken := []string{"runtime:catalog/user_config_skip/prov: prov: transport.base_url: must be a non-empty string/"}
+		brokenRevision := reload(wantBroken, true, previousRevision)
+
+		// An identical reload publishes one configuration event and no
+		// warning hint: the revision and the exact set stay unchanged.
+		reload(wantBroken, false, brokenRevision)
+
+		// Restoring the original document clears the catalog group with its
+		// own configuration event and runtime-scoped warning event.
+		writeServiceFile(t, e.configPath, disconnectedDoc)
+		reload(nil, true, brokenRevision)
 	})
 }
 

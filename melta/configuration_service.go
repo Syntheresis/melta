@@ -54,8 +54,8 @@ type configurationService struct {
 	cleanupErr  error
 
 	// warnings is the Melta-owned presentation store every successful
-	// publication's global setup/catalog/agents refresh reports into; nil
-	// (isolated service tests) drops only that passive presentation.
+	// publication's global catalog refresh reports into; nil (isolated
+	// service tests) drops only that passive presentation.
 	warnings *warningStore
 
 	// buildMu serializes initial load, reload, and every mutation's input
@@ -406,9 +406,9 @@ func (c configurationCapture) operationSecrets() map[string]map[string]string {
 }
 
 // attachWarnings wires the Melta-owned warning store. Every successful
-// publication refreshes the global setup/catalog/agents groups from its
-// published candidate at this shared publication path; a failed or canceled
-// build refreshes nothing.
+// publication refreshes the global catalog group from its published candidate
+// at this shared publication path; a failed or canceled build refreshes
+// nothing.
 func (s *configurationService) attachWarnings(warnings *warningStore) {
 	s.warnings = warnings
 }
@@ -491,11 +491,7 @@ func (s *configurationService) commit(candidate *configuration) configurationCap
 		candidate.native.preparePublishLocked()
 	}
 	s.obs.publish(func() []Event {
-		warningChanged := false
-		if s.warnings != nil {
-			warningChanged = s.warnings.setGlobal(setupSource, setupWarnings(candidate, candidate.credentials)) || warningChanged
-			warningChanged = s.warnings.setGlobal(catalogSource, catalogWarnings(candidate.catalogWarnings)) || warningChanged
-		}
+		warningChanged := s.warnings.setGlobal(catalogSource, catalogWarnings(candidate.catalogWarnings))
 		var events []Event
 		if candidate.native != nil {
 			events = append(events, candidate.native.publishLocked()...)
@@ -606,8 +602,8 @@ func (s *configurationService) buildCaptured(ctx context.Context, generation uin
 	}
 	snapshot.composition = s.composition
 	// One default model: the host's explicit choice when set, else the file's
-	// model. Admission, fallback, hydration and setup warnings all read this
-	// one captured baseline.
+	// model. Admission, fallback and hydration all read this one captured
+	// baseline.
 	snapshot.baselineModel = snapshot.model
 	if s.defaults.Model != nil {
 		snapshot.baselineModel = *s.defaults.Model
