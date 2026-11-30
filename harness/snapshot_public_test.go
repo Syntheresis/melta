@@ -126,8 +126,14 @@ func TestPublicReadSessionHistoryOwnedCapture(t *testing.T) {
 			if fact.ToolResult != nil {
 				fact.ToolResult.Metadata = json.RawMessage(`"mutated"`)
 			}
-			if fact.Signal != nil && fact.Signal.RelatedMember != nil {
-				fact.Signal.RelatedMember.ID = "mutated"
+			if fact.Signal != nil {
+				if fact.Signal.RelatedMember != nil {
+					fact.Signal.RelatedMember.ID = "mutated"
+				}
+				if fact.Signal.RelatedOperation != nil {
+					fact.Signal.RelatedOperation.SessionID = "mutated"
+					fact.Signal.RelatedOperation.OperationID = "mutated"
+				}
 			}
 			if fact.Checkpoint != nil && len(fact.Checkpoint.Facts) > 0 && fact.Checkpoint.Facts[0].Usage != nil {
 				fact.Checkpoint.Facts[0].Usage.InputTokens = 999
@@ -1077,7 +1083,7 @@ func TestPublicSnapshotChildStopRevisions(t *testing.T) {
 		// The stop and reopen publications surround the canceled run's retirement.
 		testassert.Require(t, len(closed.Steering) == 0 && !closed.History.ExecutionBusy && closed.History.Revision.LocalRevision == buffered.History.Revision.LocalRevision+5, "stopped child = steering %d busy %v; got %v, want %v", len(closed.Steering), closed.History.ExecutionBusy, closed.History.Revision.LocalRevision, buffered.History.Revision.LocalRevision+5)
 		closedFacts := closed.History.HistoryFacts(historyIDsOf(closed.History.HistoryHeaders()))
-		testassert.Require(t, len(closedFacts) == 3 && closedFacts[0].Kind == harness.EntryInput && closedFacts[1].Kind == harness.EntrySignal && closedFacts[2].Kind == harness.EntryOperationSettlement && closedFacts[2].Settlement.Status == harness.OperationInterruption, "closed child facts = %+v", closedFacts)
+		testassert.Require(t, len(closedFacts) == 2 && closedFacts[0].Kind == harness.EntryInput && closedFacts[1].Kind == harness.EntryOperationSettlement && closedFacts[1].Settlement.Status == harness.OperationInterruption, "closed child facts = %+v", closedFacts)
 		// the repeat stop is a no-op
 		{
 			err := h.Stop(ctx, res.ChildSessionID)
@@ -1323,7 +1329,6 @@ func TestPublicSnapshotOwnershipMatrix(t *testing.T) {
 			publicTurn(),                                      // op-2 turn 2 after the steered input
 			publicTurn(),                                      // the queued drain admission's turn
 			summaryAttempt("Summary."),                        // the manual compaction's summarizer turn
-			publicTurn(),                                      // the interrupted Operation's turn
 		)
 		parkEntered := make(chan struct{})
 		parkRelease := make(chan struct{})
@@ -1451,18 +1456,6 @@ func TestPublicSnapshotOwnershipMatrix(t *testing.T) {
 		compactWhenIdle(t, h, session, "comp-1")
 		<-script.arrived // the summarizer turn
 		awaitTerminal(t, h, session, "comp-1")
-
-		// A parked completed turn interrupts into the typed interruption
-		// signal, whose related-operation reference the matrix mutates.
-		script.gate = make(chan struct{})
-		submitExtra("op-5", "fifth", harness.MessageModeRegular)
-		<-script.arrived
-		{
-			err := h.Interrupt(ctx, session)
-			testassert.NoError(t, err)
-		}
-		script.releaseGate()
-		awaitTerminal(t, h, session, "op-5")
 		awaitQuiet(t, h, session) // the retiring run's drain publications land before the archived baseline
 
 		// A live job member whose completion is delivered under harness loss
@@ -1498,7 +1491,7 @@ func TestPublicSnapshotOwnershipMatrix(t *testing.T) {
 		expectedFacts, err := json.Marshal(baselineFacts)
 		testassert.NoError(t, err)
 		kinds := map[harness.EntryKind]int{}
-		var relatedOperation, relatedMember, settlementWithUsage, assistantReferences, resultMetadata bool
+		var relatedMember, settlementWithUsage, assistantReferences, resultMetadata bool
 		for _, fact := range baselineFacts {
 			kinds[fact.Kind]++
 			switch fact.Kind {
@@ -1514,7 +1507,6 @@ func TestPublicSnapshotOwnershipMatrix(t *testing.T) {
 				resultMetadata = resultMetadata || len(fact.ToolResult.Metadata) > 0
 			case harness.EntrySignal:
 				testassert.Require(t, fact.Signal != nil, "signal fact fixture lost its payload: %+v", fact)
-				relatedOperation = relatedOperation || fact.Signal.RelatedOperation != nil
 				relatedMember = relatedMember || fact.Signal.RelatedMember != nil
 			case harness.EntryCompaction:
 				testassert.Require(t, fact.Checkpoint != nil && len(fact.Checkpoint.Facts) > 0 && fact.Checkpoint.Facts[0].Usage != nil, "compaction fact fixture lost its usage: %+v", fact.Checkpoint)
@@ -1531,7 +1523,7 @@ func TestPublicSnapshotOwnershipMatrix(t *testing.T) {
 		} {
 			testassert.Require(t, kinds[kind] != 0, "fixture never produced a %s fact", kind)
 		}
-		testassert.Require(t, relatedOperation && relatedMember, "fixture never produced both signal reference shapes (related operation %v, related member %v)", relatedOperation, relatedMember)
+		testassert.Require(t, relatedMember, "fixture never produced the member reference shape")
 		testassert.Require(t, settlementWithUsage, "fixture never produced a settlement carrying its model and usage pointers")
 		var recordExpected []byte
 		for _, op := range baseline.Operations {
@@ -1627,10 +1619,6 @@ func TestPublicSnapshotOwnershipMatrix(t *testing.T) {
 				fact.ToolResult.AssistantEntry.EntryID = "mutated"
 				fact.ToolResult.Content = "mutated"
 			case fact.Signal != nil:
-				if fact.Signal.RelatedOperation != nil {
-					fact.Signal.RelatedOperation.SessionID = "mutated"
-					fact.Signal.RelatedOperation.OperationID = "mutated"
-				}
 				if fact.Signal.RelatedMember != nil {
 					fact.Signal.RelatedMember.Kind = "mutated"
 					fact.Signal.RelatedMember.ID = "mutated"

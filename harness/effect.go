@@ -574,11 +574,10 @@ func (h *Harness) beginModelEffect(ctx context.Context, c *coordinator, operatio
 // records the completed calls' reservations; the suspended running request
 // state survives a result that produced a pending batch and clears at every
 // request's result with no batch — including the completed summary request
-// before the strategy folds its output. A
-// terminal result runs the common terminal helper — preserving any produced
-// assistant payload, interrupting every call that will not execute, appending
-// exactly one interruption signal, appending the settlement entry, writing the
-// terminal Operation, and clearing the Session current Operation — all
+// before the strategy folds its output. A terminal result runs the common
+// terminal helper — preserving any produced assistant payload, interrupting
+// every call that will not execute, appending the settlement entry, writing
+// the terminal Operation, and clearing the Session current Operation — all
 // atomically. A non-nil intent must find its committed model effect intent,
 // whose reserved identity the settlement consumes when no assistant payload
 // exists; a nil intent (the outer terminal settlement after agent.Run)
@@ -799,14 +798,13 @@ func (d *executionDriver) commitEffectResult(ctx context.Context, intent *modelE
 // produced assistant payload with its completed calls' reservations, writes
 // model.ResultInterrupted under every remaining committed tool-result identity
 // whose call will not execute — a terminal Operation leaves no unresolved
-// call — appends exactly one interruption signal for an interruption terminal,
-// appends the Operation settlement entry, writes the terminal Operation with
-// its usage totals, and clears the Session current Operation and the running
-// request state, all atomically. The settlement entry consumes a committed
-// model effect's reserved identity when no assistant payload exists; every
-// other settlement takes a fresh identity. A no-output settlement that closed
-// a request owns that request's evidence exactly once — the committed model
-// intent's effective evidence when one is live, otherwise the retained
+// call — appends the Operation settlement entry, writes the terminal Operation
+// with its usage totals, and clears the Session current Operation and the
+// running request state, all atomically. The settlement entry consumes a
+// committed model effect's reserved identity when no assistant payload exists;
+// every other settlement takes a fresh identity. A no-output settlement that
+// closed a request owns that request's evidence exactly once — the committed
+// model intent's effective evidence when one is live, otherwise the retained
 // maintenance carry — and the settlement never repeats evidence an assistant
 // entry already owns. A maintenance settlement's facts (its producer identity,
 // actual input, and consumed evidence) settle on the successful checkpoint or
@@ -923,15 +921,6 @@ func commitTerminalSettlement(tx Transaction, sessionID, operationID string, cur
 			return OperationRecord{}, SessionRecord{}, nil, err
 		}
 		newEntries = append(newEntries, adopted)
-	}
-
-	// The interruption terminal appends exactly one interruption signal.
-	if terminal == OperationInterruption {
-		entry, err := newSignalEntry(tx, sessionID, operationID, SignalInterruption)
-		if err != nil {
-			return OperationRecord{}, SessionRecord{}, nil, err
-		}
-		newEntries = append(newEntries, *entry)
 	}
 
 	// The settlement entry consumes the model effect's reserved identity
@@ -1073,38 +1062,6 @@ func insertAndAdopt(tx Transaction, sessionID string, draft EntryDraft) (graphEn
 		return graphEntry{}, corruptSession(sessionID, "committed entry %s: %v", inserted.ID, err)
 	}
 	return adopted, nil
-}
-
-// newSignalEntry builds and commits one signal entry of the given kind through
-// the transaction, returning its codec-cloned view entry.
-func newSignalEntry(tx Transaction, sessionID, operationID string, kind SignalKind) (*graphEntry, error) {
-	entryID, err := newHexID()
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrStorage, err)
-	}
-	entry := signalEntry{
-		SessionID:        sessionID,
-		EntryID:          entryID,
-		OperationID:      operationID,
-		Signal:           kind,
-		RelatedOperation: &operationRef{SessionID: sessionID, OperationID: operationID},
-		Content:          signalContent(kind),
-	}
-	payload, err := encodeSignalEntry(entry)
-	if err != nil {
-		return nil, err
-	}
-	adopted, err := insertAndAdopt(tx, sessionID, EntryDraft{
-		SessionID:   sessionID,
-		ID:          entryID,
-		OperationID: operationID,
-		Kind:        EntrySignal,
-		Payload:     payload,
-	})
-	if err != nil {
-		return nil, err
-	}
-	return &adopted, nil
 }
 
 // usageCount converts one model usage report into its durable count.

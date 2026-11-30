@@ -1023,9 +1023,9 @@ func TestModelEffectCompactBoundaryExcludesPostFreezeAppends(t *testing.T) {
 // TestModelEffectCompactTriggerFullInputCommitAttributesUsage is the
 // full-input commit observation the deleted rolling rows carried. One prior
 // Operation of the session settles as interruption before any model attempt,
-// committing its input and interruption signal; the rich tool call and
-// complete result follow, then the refusal turn. The ordinary manual compact
-// then receives the complete ordered frozen input exactly once; the expected
+// committing its input; the rich tool call and complete result follow, then
+// the refusal turn. The ordinary manual compact then receives the complete
+// ordered frozen input exactly once; the expected
 // serialized lines are independently authored (not recomputed by the
 // serializer the producer uses), including the raw tool-call argument bytes,
 // and the one response's reported usage lands on the Operation-owned
@@ -1094,16 +1094,12 @@ func TestModelEffectCompactTriggerFullInputCommitAttributesUsage(t *testing.T) {
 	graph, err := validateFixture(t, store, sessionID)
 	testassert.NoError(t, err)
 	var assistants int
-	var signals int
 	for i := range graph.Entries {
 		if graph.Entries[i].Assistant != nil {
 			assistants++
 		}
-		if graph.Entries[i].Signal != nil {
-			signals++
-		}
 	}
-	testassert.Require(t, assistants == 2 && signals == 1, "produced rich history = %d assistants, %d signals, want the rich and refusal turns beside the interruption signal", assistants, signals)
+	testassert.Require(t, assistants == 2, "produced rich history = %d assistants, want the rich and refusal turns", assistants)
 
 	testassert.NoError(t, runManualCompact(t, h, c, sessionID, "compact-1"))
 	testassert.Equal(t, len(requests), 1)
@@ -1174,11 +1170,10 @@ type compactPieceWirePart struct {
 	OpaqueWireType string
 }
 
-// wantRichPieceLines is the expected wire shape of the rich prefix's six
+// wantRichPieceLines is the expected wire shape of the rich prefix's five
 // serialized lines, in conversation order.
 var wantRichPieceLines = []compactPieceWireLine{
 	{Role: "user", Content: []compactPieceWirePart{{Kind: "text", Text: "interrupted question"}}},
-	{Role: "user", Content: []compactPieceWirePart{{Kind: "text", Text: "<system-signal>Operation interrupted.</system-signal>"}}},
 	{Role: "user", Content: []compactPieceWirePart{{Kind: "text", Text: "question one"}}},
 	{Role: "assistant", Content: []compactPieceWirePart{
 		{Kind: "text", Text: "working"},

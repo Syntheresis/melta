@@ -277,7 +277,7 @@ func TestComposedSQLiteRuntime(t *testing.T) {
 			kinds = append(kinds, string(entry.Kind))
 		}
 		sort.Strings(kinds)
-		testassert.Require(t, slices.Equal(kinds, []string{string(harness.EntryInput), string(harness.EntryOperationSettlement), string(harness.EntrySignal)}), "repaired Session entries = %v, want the admitted input, the interruption signal, and the settlement", kinds)
+		testassert.Require(t, slices.Equal(kinds, []string{string(harness.EntryInput), string(harness.EntryOperationSettlement)}), "repaired Session entries = %v, want the admitted input and the settlement", kinds)
 		session := readSessionRegister(t, store, sessionID)
 		testassert.Equal(t, session, "")
 		testassert.Equal(t, executions.Load(), 1)

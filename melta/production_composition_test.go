@@ -250,35 +250,6 @@ func chainToolResults(t *testing.T, store harness.Storage, sessionID string) map
 	return results
 }
 
-// chainSessionSignal reads one session's committed signal entries.
-func chainSessionSignals(t *testing.T, store harness.Storage, sessionID string) []struct {
-	Signal  string
-	Content string
-} {
-	t.Helper()
-	entries, err := store.ReadEntries(context.Background(), sessionID, 0)
-	testassert.NoError(t, err)
-	var signals []struct {
-		Signal  string
-		Content string
-	}
-	for _, entry := range entries {
-		if entry.Kind != harness.EntrySignal {
-			continue
-		}
-		var wire struct {
-			Signal  string `json:"signal"`
-			Content string `json:"content"`
-		}
-		testassert.NoError(t, json.Unmarshal(entry.Payload, &wire))
-		signals = append(signals, struct {
-			Signal  string
-			Content string
-		}{Signal: wire.Signal, Content: wire.Content})
-	}
-	return signals
-}
-
 // TestProductionCrossBoundaryComposition chains, in one production
 // composition over both stores through public Open: an end-to-end
 // hook-rewritten tool call, a mid-flight config reload, a buffered steering
@@ -288,7 +259,7 @@ func chainSessionSignals(t *testing.T, store harness.Storage, sessionID string) 
 // now applies and settles only its call, a later apply_patch call that finds
 // its source already moved, the next admitted operation on the reloaded
 // revision, an owner-context cancellation settling the standard interruption
-// signal, and a restart over the same data root with a post-repair admission.
+// detail, and a restart over the same data root with a post-repair admission.
 func TestProductionCrossBoundaryComposition(t *testing.T) {
 	eachProductionStore(t, func(t *testing.T, e *productionEnv) {
 		ctx := context.Background()
@@ -534,7 +505,7 @@ func TestProductionCrossBoundaryComposition(t *testing.T) {
 
 		// 8. The production-reachable cancellation act: the owner context
 		// cancels while an operation is active, and the operation settles
-		// interrupted with the standard model-visible signal.
+		// interrupted with the standard detail.
 		cxl, err := r.createSession(ctx, filepath.Join(home, "chain-ws-3"), "chained")
 		testassert.NoError(t, err)
 		submitThroughRuntime(t, r, cxl.Identity.SessionID, "op-3", "parked")
@@ -543,8 +514,6 @@ func TestProductionCrossBoundaryComposition(t *testing.T) {
 		testassert.NoError(t, r.Close(ctx))
 		status, detail := operationRegisterTerminal(t, e.store, cxl.Identity.SessionID, "op-3")
 		testassert.Require(t, status == harness.OperationInterruption && detail == "agent interrupted", "canceled operation = (%q, %q), want the committed interruption with the standard detail", status, detail)
-		signals := chainSessionSignals(t, e.store, cxl.Identity.SessionID)
-		testassert.Require(t, len(signals) == 1 && signals[0].Signal == "interruption" && signals[0].Content == "Operation interrupted.", "canceled operation signals = %+v, want exactly the standard interruption signal", signals)
 
 		// 9. Restart: a fresh Open over the same data root runs recovery over
 		// the committed interruption evidence and a post-repair admitted

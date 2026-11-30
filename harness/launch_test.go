@@ -737,10 +737,10 @@ func TestLaunchChildSessionSettlesRejectedHandoff(t *testing.T) {
 	childRec, err := h.ReadSessionHeader(context.Background(), childID)
 	testassert.NoError(t, err)
 	testassert.Equal(t, childRec.CurrentOperationID, "")
-	// input, interruption signal, settlement
+	// input, settlement
 	{
 		n := storedEntryCount(store, childID)
-		testassert.Equal(t, n, 3)
+		testassert.Equal(t, n, 2)
 	}
 	testassert.Equal(t, runtimeInputTextRaw(t, store, testSessionID), "Session "+childID+": interruption")
 	{

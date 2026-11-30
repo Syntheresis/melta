@@ -3449,10 +3449,10 @@ func plainInterruptedResults(ids ...string) []recoveredToolResult {
 // Session's durable state: the terminal interruption with the exact detail,
 // no active or pending effects, the cleared Session current Operation, and
 // the exact committed tail — one interrupted tool result under each reserved
-// identity in order with its expected stored content and evidence, exactly
-// one signal, and the one settlement entry under wantSettlementID (or a fresh
-// identity when it is empty). Every pre-recovery entry stays byte-identical:
-// no replay, repair, or truncation.
+// identity in order with its expected stored content and evidence, and the one
+// settlement entry under wantSettlementID (or a fresh identity when it is
+// empty). Every pre-recovery entry stays byte-identical: no replay, repair, or
+// truncation.
 func assertRecoveredOperation(t *testing.T, store harness.Storage, sessionID, operationID string, preEntries []harness.Entry, wantSettlementID string, wantResults []recoveredToolResult) {
 	t.Helper()
 	state := recoverOpStateAt(t, store, sessionID, operationID)
@@ -3475,11 +3475,11 @@ func assertRecoveredOperation(t *testing.T, store harness.Storage, sessionID, op
 		current := recoverSessionCurrent(t, store, sessionID)
 		testassert.Equal(t, current, "")
 	}
-	wantTail := make([]harness.EntryKind, 0, len(wantResults)+2)
+	wantTail := make([]harness.EntryKind, 0, len(wantResults)+1)
 	for range wantResults {
 		wantTail = append(wantTail, harness.EntryToolResult)
 	}
-	wantTail = append(wantTail, harness.EntrySignal, harness.EntryOperationSettlement)
+	wantTail = append(wantTail, harness.EntryOperationSettlement)
 	entries := recoverEntries(t, store, sessionID)
 	testassert.Require(t, len(entries) == len(preEntries)+len(wantTail), "recovered entries = %d, want the pre-recovery %d plus the %d recovery commits", len(entries), len(preEntries), len(wantTail))
 	for i, want := range preEntries {
@@ -5070,14 +5070,13 @@ func TestPublicForkPreparationRefusalLeavesNoDestination(t *testing.T) {
 // through public operations: an idle source forks at a committed input
 // boundary; the destination inherits the source Workspace and current Agent
 // type with informational source/boundary lineage and zero usage; only the
-// strict-before-boundary input, assistant, tool_result, and signal entries
-// are copied, under new operationless identities with cleared usage, the
-// rewritten result/assistant references, and the copied signal's source
-// Operation left as informational history; settlements and the boundary
-// itself are excluded; the fresh admission carries the caller's replacement
-// origin and provenance and owns a running message Operation; the source
-// stays byte-identical; and the destination execution starts after the commit
-// and projects the copied prefix before the fork input.
+// strict-before-boundary input, assistant, and tool_result entries are copied,
+// under new operationless identities with cleared usage and the rewritten
+// result/assistant references; settlements and the boundary itself are
+// excluded; the fresh admission carries the caller's replacement origin and
+// provenance and owns a running message Operation; the source stays
+// byte-identical; and the destination execution starts after the commit and
+// projects the copied prefix before the fork input.
 func TestPublicForkCopiesPrefixAndAdmits(t *testing.T) {
 	eachStore(t, func(t *testing.T, store harness.Storage) {
 		ctx := context.Background()
@@ -5178,7 +5177,7 @@ func TestPublicForkCopiesPrefixAndAdmits(t *testing.T) {
 		<-forkScript.arrived // the destination execution reached its model boundary
 		{
 			got := texts(forkScript.seen()[0])
-			testassert.Require(t, len(got) == 6 && got[0] == "system" && got[1] == "hello" && got[2] == "done" && got[3] == "ran call-1" && got[4] == "<system-signal>Operation interrupted.</system-signal>" && got[5] == "fork input", "fork projection = %v, want the copied prefix before the fork input", got)
+			testassert.Require(t, len(got) == 5 && got[0] == "system" && got[1] == "hello" && got[2] == "done" && got[3] == "ran call-1" && got[4] == "fork input", "fork projection = %v, want the copied prefix before the fork input", got)
 		}
 		forkScript.releaseGate()
 		awaitTerminal(t, f2.h, dest, "fork-1") // the fork turn's settlement commits before the convergence cancellation
@@ -5196,20 +5195,20 @@ func TestPublicForkCopiesPrefixAndAdmits(t *testing.T) {
 		// the destination carries exactly the copied prefix, then the fresh
 		// user-origin admission input and the fork's model-originated terminal
 		entries := recoverEntries(t, store, dest)
-		wantKinds := []harness.EntryKind{harness.EntryInput, harness.EntryAssistant, harness.EntryToolResult, harness.EntrySignal, harness.EntryInput, harness.EntryOperationSettlement}
-		testassert.Require(t, len(entries) == len(wantKinds), "destination entries = %d, want the %d copied prefix entries, the fork admission, and the fork's settled turn", len(entries), 4)
+		wantKinds := []harness.EntryKind{harness.EntryInput, harness.EntryAssistant, harness.EntryToolResult, harness.EntryInput, harness.EntryOperationSettlement}
+		testassert.Require(t, len(entries) == len(wantKinds), "destination entries = %d, want the %d copied prefix entries, the fork admission, and the fork's settled turn", len(entries), 3)
 		sourceIDs := map[string]bool{}
 		for _, entry := range before.entries {
 			sourceIDs[entry.ID] = true
 		}
 		for i, entry := range entries {
 			testassert.Require(t, entry.Kind == wantKinds[i] && entry.SessionID == dest, "destination entry %d is a %s entry, want %s; destination entry %d addresses session %q", i, entry.Kind, wantKinds[i], i, entry.SessionID)
-			if i < 4 { // copied prefix entries are operationless and freshly identified
+			if i < 3 { // copied prefix entries are operationless and freshly identified
 				testassert.Require(t, entry.OperationID == "", "copied entry %s carries operation %q, want no source ownership", entry.ID, entry.OperationID)
 				testassert.Require(t, !sourceIDs[entry.ID], "copied entry %s reuses a source identity", entry.ID)
 			}
 		}
-		testassert.Require(t, entries[4].OperationID == "fork-1", "fork admission entry = %+v, want it owned by fork-1", entries[4])
+		testassert.Require(t, entries[3].OperationID == "fork-1", "fork admission entry = %+v, want it owned by fork-1", entries[3])
 		var copiedInput struct {
 			Origin string `json:"origin"`
 		}
@@ -5251,24 +5250,11 @@ func TestPublicForkCopiesPrefixAndAdmits(t *testing.T) {
 		testassert.Require(t, copiedResult.AssistantEntry.SessionID == dest && copiedResult.AssistantEntry.EntryID == entries[1].ID && copiedResult.ToolCallID == "call-1" && string(copiedResult.Metadata) == `{ "n" : [1, 1.0, 1e0, 9007199254740993], "s" : "<>&" }`, "copied result reference = %+v, want it rewritten inside the copied prefix; copied result metadata = %s, want the source metadata preserved verbatim", copiedResult.AssistantEntry, copiedResult.Metadata)
 		testassert.Require(t, string(copiedResult.NormalizedArguments) == `{"x":1}`, "copied result arguments = %s", copiedResult.NormalizedArguments)
 		testassert.Require(t, copiedResult.Implementation != nil && copiedResult.Implementation.ID == "echo", "copied implementation = %+v", copiedResult.Implementation)
-		var copiedSignal struct {
-			Signal           string `json:"signal"`
-			Content          string `json:"content"`
-			RelatedOperation struct {
-				SessionID   string `json:"session_id"`
-				OperationID string `json:"operation_id"`
-			} `json:"related_operation"`
-		}
-		{
-			err := json.Unmarshal(entries[3].Payload, &copiedSignal)
-			testassert.NoError(t, err)
-		}
-		testassert.Require(t, copiedSignal.Signal == "interruption" && copiedSignal.Content == "Operation interrupted." && copiedSignal.RelatedOperation.SessionID == source && copiedSignal.RelatedOperation.OperationID == "op-1", "copied signal = %+v, want the interruption signal related to its source Operation", copiedSignal)
 		var admission struct {
 			Origin string `json:"origin"`
 		}
 		{
-			err := json.Unmarshal(entries[4].Payload, &admission)
+			err := json.Unmarshal(entries[3].Payload, &admission)
 			testassert.NoError(t, err)
 		}
 		testassert.Equal(t, admission.Origin, "user")
@@ -6312,9 +6298,9 @@ func rawSettledSuccessOperation(t *testing.T, store harness.Storage, sessionID, 
 // prior committed compaction and settled post-compaction turns, settles as
 // the runtime-loss interruption through the quiescent recovery — the previous
 // projection stays current, no effect replays, the seeded entries stay
-// byte-identical with only the signal and settlement committed, the re-run
-// writes nothing, and the next admission over the repaired state projects the
-// prior summary and post-boundary entries.
+// byte-identical with only the settlement committed, the re-run writes
+// nothing, and the next admission over the repaired state projects the prior
+// summary and post-boundary entries.
 func TestPublicRecoverRunningCompactOperation(t *testing.T) {
 	eachStore(t, func(t *testing.T, store harness.Storage) {
 		ctx := context.Background()
@@ -6347,7 +6333,7 @@ func TestPublicRecoverRunningCompactOperation(t *testing.T) {
 		}
 		// The compact Operation settles as the runtime-loss interruption with
 		// no effect replay: the settlement consumes the reserved identity and
-		// the committed tail is exactly the signal and the settlement.
+		// the committed tail is exactly the settlement.
 		assertRecoveredOperation(t, store, sessionID, "compact-op", pre, reserved, nil)
 		assertRecoverIdempotent(t, store, sessionID, "compact-op")
 
@@ -6378,8 +6364,8 @@ func TestPublicRecoverRunningCompactOperation(t *testing.T) {
 		testassert.Require(t, sessWire.State.CurrentOperationID == "" && sessWire.State.CheckpointEntryID == compactionID, "recovered session state = %+v, want the cleared current Operation and the previous projection", sessWire.State)
 
 		// The next admission over the repaired state projects the prior
-		// summary, the post-boundary entries, and the interruption signal —
-		// through the real public path, with no replayed effect.
+		// summary and post-boundary entries — through the real public path,
+		// with no replayed effect.
 		script := newScriptModel(publicTurn())
 		f := newPublicFixture(t, store, script, nil)
 		defer f.close()
@@ -6412,7 +6398,6 @@ func TestPublicRecoverRunningCompactOperation(t *testing.T) {
 			"[Previous conversation summary]\n\nseeded summary\n\n[End of summary. Continue from here.]",
 			"after the summary",
 			"later answer",
-			"<system-signal>Operation interrupted.</system-signal>",
 			"next question",
 		}
 		testassert.Require(t, len(got) == len(want), "next admission projection = %q, want %q", got, want)
@@ -6528,7 +6513,7 @@ func TestPublicRecoverRunningAutomaticMaintenanceWitnessesProducer(t *testing.T)
 			testassert.NoError(t, err)
 		}
 		// Settled with no replay: the reserved identity is consumed, the
-		// committed tail is exactly the signal and the settlement, and a second
+		// committed tail is exactly the settlement, and a second
 		// run writes nothing.
 		assertRecoveredOperation(t, store, sessionID, "maint-op", pre, reserved, nil)
 		assertRecoverIdempotent(t, store, sessionID, "maint-op")

@@ -654,9 +654,9 @@ func TestForkBoundaryResolution(t *testing.T) {
 // TestHistoryPageAttachesResultsBeyondTheBaseRange proves the page producer
 // resolves every selected assistant's reserved result identities through the
 // same captured history view, including results committed after the page's
-// last base entry: the anchored page ending just before the interruption
-// signal still carries the interrupted assistant's published call outcomes,
-// and no result entry forms an item of its own.
+// last base entry: the anchored page ending just before the terminal end item
+// still carries the interrupted assistant's published call outcomes, and no
+// result entry forms an item of its own.
 func TestHistoryPageAttachesResultsBeyondTheBaseRange(t *testing.T) {
 	eachPrepStore(t, func(t *testing.T, store harness.Storage) {
 		ctx := context.Background()
@@ -684,23 +684,20 @@ func TestHistoryPageAttachesResultsBeyondTheBaseRange(t *testing.T) {
 		awaitOperation(t, bg.r, session, "op-1", harness.OperationInterruption)
 		awaitIdleSession(t, bg.r, session)
 
-		// The interruption signal's item identity anchors the older page.
+		// The terminal end item is the last item and its identity anchors the
+		// older page.
 		newest, err := bg.r.GetHistory(ctx, testCaller(bg.r), session, nil)
 		testassert.NoError(t, err)
-		signalAnchor := ""
-		for _, item := range newest.Items {
-			if kind, _ := item.Discriminator(); kind == "signal" {
-				signalAnchor = wireItemID(t, item)
-			}
-		}
-		if signalAnchor == "" {
-			t.Fatalf("newest page items = %s, want the interruption signal", itemKinds(t, newest.Items))
-		}
+		testassert.Require(t, len(newest.Items) != 0, "newest page items = %s, want the terminal end", itemKinds(t, newest.Items))
+		last := newest.Items[len(newest.Items)-1]
+		lastKind, _ := last.Discriminator()
+		testassert.Require(t, lastKind == "operation_end", "newest page items = %s, want the terminal end last", itemKinds(t, newest.Items))
+		endAnchor := wireItemID(t, last)
 
-		page, err := bg.r.GetHistory(ctx, testCaller(bg.r), session, cursorBody(t, cursorJSON(session, signalAnchor)))
+		page, err := bg.r.GetHistory(ctx, testCaller(bg.r), session, cursorBody(t, cursorJSON(session, endAnchor)))
 		testassert.NoError(t, err)
 		if len(page.Items) != 2 { // the input and the interrupted assistant
-			t.Fatalf("anchored page = %s, want the input and the assistant before the signal", itemKinds(t, page.Items))
+			t.Fatalf("anchored page = %s, want the input and the assistant before the end", itemKinds(t, page.Items))
 		}
 		assistant, err := page.Items[1].AsAssistantItem()
 		testassert.Require(t, err == nil && len(assistant.ToolCalls) == 2, "anchored assistant = %+v err %v, want both published calls", assistant, err)
