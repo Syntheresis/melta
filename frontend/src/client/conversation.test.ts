@@ -89,6 +89,7 @@ describe('Conversation item variants', () => {
     expect(toolCalls?.[1].querySelector('.status')?.textContent).toContain('error');
     const completion = [...target.querySelectorAll('.system-msg')].find((element) => element.textContent?.includes('stopped by user'));
     expect(completion?.querySelector('.signal-label')?.textContent).toBe('Background completed');
+    expect(completion?.textContent).toContain('job1');
     expect(completion?.querySelector('.signal-content')?.textContent).toBe('stopped by user');
     const checkpoint = target.querySelector('.system-msg.checkpoint');
     expect(checkpoint?.textContent).toContain('earlier work summarized');

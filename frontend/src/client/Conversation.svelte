@@ -122,6 +122,7 @@
     {:else if item.kind === 'background_completion'}
       <div class="system-msg">
         <span class="signal-label">Background completed</span>
+        <span class="signal-related"> ({item.id})</span>
         {#if item.content}<div class="signal-content">{item.content}</div>{/if}
       </div>
     {:else if item.kind === 'context_checkpoint'}
