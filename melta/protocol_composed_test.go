@@ -979,11 +979,10 @@ func TestProtocolComposedFlow(t *testing.T) {
 		envOutput := *envAssistant.ToolCalls[0].Content
 		testassert.Require(t, strings.Contains(envOutput, "composed-shell-value|") && !strings.Contains(envOutput, composedFlowConnectKey), "environment command output = %q, want the shell-exported sibling visible; environment command output = %q, want the late-managed connect key scrubbed", envOutput, envOutput)
 
-		// The disconnect refusal: the credential state the disconnect
-		// published governs the next admission. The selected model is
-		// configured while the provider is connected, the disconnect removes
-		// the managed key, and the following admission refuses with no
-		// published Operation.
+		// The disconnect moves the next admission onto the previous pair:
+		// the selected model is configured while the provider is connected,
+		// the disconnect removes the managed key, and the admitted
+		// Operation's first request fails with the missing-key reason.
 		editArguments, err := json.Marshal(map[string]string{"definition_id": "main", "model": "connprov/cm"})
 		testassert.NoError(t, err)
 		edit := json.RawMessage(editArguments)
@@ -1009,27 +1008,22 @@ func TestProtocolComposedFlow(t *testing.T) {
 		disconnected, err := c.DisconnectProviderWithResponse(ctx, &protocol.DisconnectProviderParams{ProviderId: "connprov"})
 		testassert.NoError(t, err)
 		testassert.Require(t, disconnected.JSON200 != nil && disconnected.JSON200.Result != nil && !disconnected.JSON200.Result.Connected, "disconnect response = %+v, want the disconnected provider view", disconnected.JSON200)
-		var refusedPart protocol.ContentPart
-		testassert.NoError(t, refusedPart.FromTextPart(protocol.TextPart{Kind: protocol.TextPartKindText, Text: "refused turn"}))
-		refusedSubmit, err := c.SubmitSessionWithResponse(ctx, main, protocol.SubmitRequest{
-			OperationId: "op-refused",
-			Mode:        protocol.SubmitRequestModeRegular,
-			Content:     []protocol.ContentPart{refusedPart},
-		})
-		testassert.NoError(t, err)
-		testassert.Require(t, refusedSubmit.JSONDefault != nil && refusedSubmit.JSONDefault.Code == protocol.ErrorCodeInvalid && refusedSubmit.HTTPResponse.StatusCode == http.StatusBadRequest, "refused submit response = %+v (status %d), want the typed invalid refusal over HTTP 400", refusedSubmit.JSONDefault, refusedSubmit.HTTPResponse.StatusCode)
-		afterRefusal := composedHydrate(t, c, main)
-		for _, operation := range afterRefusal.Operations {
-			testassert.Require(t, operation.OperationId != "op-refused", "the refused admission published operation %+v, want no Operation", operation)
-		}
-		for _, item := range afterRefusal.Conversation.Items {
-			if composedItemKind(t, item) != "input" {
-				continue
+		composedSubmit(t, c, main, "op-missing-key", "please write")
+		missingKey := composedAwaitOp(t, c, main, "op-missing-key", protocol.OperationStatusFailure)
+		var missingDetail string
+		for _, operation := range missingKey.Operations {
+			if operation.OperationId == "op-missing-key" && operation.Detail != nil {
+				missingDetail = *operation.Detail
 			}
-			input, err := item.AsInputItem()
-			testassert.NoError(t, err)
-			testassert.Require(t, input.OperationId == nil || *input.OperationId != "op-refused", "the refused admission published input %+v, want no published input", input)
 		}
+		testassert.Require(t, strings.Contains(missingDetail, composedConnectKeyEnv) && strings.Contains(missingDetail, "connprov"), "missing-key failure detail = %q, want the provider's variable and identity", missingDetail)
+		stream.wait(func(event protocol.Event) bool {
+			if composedDiscriminator(t, event) != "scope_closed" {
+				return false
+			}
+			body, err := event.AsScopeEvent()
+			return err == nil && body.Scope.OperationId == "op-missing-key"
+		}, "op-missing-key scope closure")
 
 		// 9. Archive keeps history readable; reopen; delete removes every
 		// read; the surviving workspace list is intact.

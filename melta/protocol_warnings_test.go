@@ -55,7 +55,7 @@ func sessionWarningPresent(warnings []protocol.Warning, sessionID string) bool {
 // TestWarningsPromptReplaceClearAndFailedPreparationNoChange pins the prompt
 // group's lifetime over the real production preparation: a successful
 // preparation replaces the Session's group, a later warning-free preparation
-// clears it, and a failed preparation or hook changes nothing.
+// clears it, and a failed hook changes nothing.
 func TestWarningsPromptReplaceClearAndFailedPreparationNoChange(t *testing.T) {
 	eachProductionStore(t, func(t *testing.T, e *productionEnv) {
 		ctx := context.Background()
@@ -114,7 +114,6 @@ func TestWarningsPromptReplaceClearAndFailedPreparationNoChange(t *testing.T) {
 		testassert.NoError(t, err)
 		found := warningOf(first.Warnings, "runtime:prompt", "rules_not_found", sessionID)
 		testassert.Require(t, found != nil && found.Message == "No AGENTS.md found", "prompt warning after successful preparation = %+v, want the assembled rules warning for the session", found)
-		testassert.Require(t, warningOf(first.Warnings, "runtime:setup", "setup_no_model", "") != nil && first.WarningsRevision.Revision != "0", "global setup warning missing: %+v; warning revision = %q, want the advanced counter", first.Warnings, first.WarningsRevision.Revision)
 
 		// A warning-free successful preparation replaces the prior group with
 		// nothing: the same Session's next preparation clears it.
@@ -130,21 +129,8 @@ func TestWarningsPromptReplaceClearAndFailedPreparationNoChange(t *testing.T) {
 			testassert.Require(t, err == nil && revision != 0, "warning revision after the clearing preparation = %q (%v), want an advanced counter", cleared.WarningsRevision.Revision, err)
 		}
 
-		// A failed preparation changes nothing: the missing credential
-		// rejects admission before any publication.
+		// A failed preparation changes nothing.
 		before, err := r.GetWarnings(ctx, testCaller(r))
-		testassert.NoError(t, err)
-		e.t.Setenv("PRODUCTION_TEST_KEY", "")
-		_, err = r.Reload(ctx, testCaller(r))
-		testassert.NoError(t, err)
-		failedSession, err := r.createSession(ctx, e.workspace("prompt-ws-3"), "worker")
-		testassert.NoError(t, err)
-		{
-			err := submitExpectFailure(r, failedSession.Identity.SessionID, "op-failed", "hello")
-			testassert.Require(t, err != nil, "the missing-credential submit succeeded, want the failed preparation")
-		}
-		e.t.Setenv("PRODUCTION_TEST_KEY", "production-secret-1")
-		_, err = r.Reload(ctx, testCaller(r))
 		testassert.NoError(t, err)
 
 		// A failed hook (unknown tool in the returned candidate is rejected
@@ -166,16 +152,16 @@ func TestWarningsPromptReplaceClearAndFailedPreparationNoChange(t *testing.T) {
 		testassert.NoError(t, err)
 		testassert.Equal(t, after.WarningsRevision.Revision, before.WarningsRevision.Revision)
 		if !slices.Equal(warningBodies(before.Warnings), warningBodies(after.Warnings)) {
-			t.Fatalf("warnings changed on failed preparations:\n%v\n%v", warningBodies(before.Warnings), warningBodies(after.Warnings))
+			t.Fatalf("warnings changed on the failed hook:\n%v\n%v", warningBodies(before.Warnings), warningBodies(after.Warnings))
 		}
-		// No warning hint fired for the failed preparation or hook: the
-		// passive stream stays silent for both new Sessions. The earlier
-		// successful preparations' own hints may still be queued, so only
-		// the original Session's hints are tolerated.
+		// No warning hint fired for the failed hook: the passive stream stays
+		// silent for the new Session. The earlier successful preparations'
+		// own hints may still be queued, so only the original Session's hints
+		// are tolerated.
 		for {
 			select {
 			case event, ok := <-promptSub.Events():
-				testassert.Require(t, ok, "the prompt subscription closed around the failed preparations")
+				testassert.Require(t, ok, "the prompt subscription closed around the failed hook")
 				if eventKind(t, event) != "warning_changed" {
 					continue
 				}
@@ -184,7 +170,7 @@ func TestWarningsPromptReplaceClearAndFailedPreparationNoChange(t *testing.T) {
 				if hintSession, _ := scopeSessionIdentity(t, body.Scope); hintSession == sessionID {
 					continue
 				}
-				t.Fatalf("a failed preparation published a warning hint: %+v", body)
+				t.Fatalf("the failed hook published a warning hint: %+v", body)
 			default:
 			}
 			break
@@ -262,7 +248,7 @@ func TestWarningsTwoSessionsHydrationFiltersOwnAndGlobals(t *testing.T) {
 
 		all, err := r.GetWarnings(ctx, testCaller(r))
 		testassert.NoError(t, err)
-		testassert.Require(t, warningOf(all.Warnings, "runtime:prompt", "rules_not_found", sessionA.Identity.SessionID) != nil && warningOf(all.Warnings, "runtime:prompt", "rules_read_error", sessionB.Identity.SessionID) != nil && warningOf(all.Warnings, "runtime:setup", "setup_no_model", "") != nil, "unfiltered read misses session A's prompt warning: %+v; unfiltered read misses session B's prompt warning: %+v; unfiltered read misses the global setup warning: %+v", all.Warnings, all.Warnings, all.Warnings)
+		testassert.Require(t, warningOf(all.Warnings, "runtime:prompt", "rules_not_found", sessionA.Identity.SessionID) != nil && warningOf(all.Warnings, "runtime:prompt", "rules_read_error", sessionB.Identity.SessionID) != nil, "unfiltered read misses session A's prompt warning: %+v; unfiltered read misses session B's prompt warning: %+v", all.Warnings, all.Warnings)
 		catalogWarning := warningOf(all.Warnings, "runtime:catalog", "incomplete_model", "")
 		testassert.Require(t, catalogWarning != nil && strings.Contains(catalogWarning.Message, "prov/inc"), "unfiltered read misses the real catalog warning: %+v", all.Warnings)
 		testassert.Require(t, warningOf(all.Warnings, "runtime:agents", "invalid_agent_type", "") == nil, "valid definitions produced an agent warning: %+v", all.Warnings)
@@ -274,7 +260,7 @@ func TestWarningsTwoSessionsHydrationFiltersOwnAndGlobals(t *testing.T) {
 		testassert.Require(t, warningOf(hydrationA.Warnings, "runtime:prompt", "rules_not_found", sessionA.Identity.SessionID) != nil && warningOf(hydrationA.Warnings, "runtime:prompt", "rules_read_error", sessionB.Identity.SessionID) == nil && warningOf(hydrationA.Warnings, "runtime:agents", "invalid_agent_type", "") == nil, "hydration A warnings = %+v", hydrationA.Warnings)
 		testassert.Require(t, warningOf(hydrationB.Warnings, "runtime:prompt", "rules_read_error", sessionB.Identity.SessionID) != nil && warningOf(hydrationB.Warnings, "runtime:prompt", "rules_not_found", sessionA.Identity.SessionID) == nil, "hydration B misses its own prompt warning: %+v; hydration B contains the sibling's prompt warning: %+v", hydrationB.Warnings, hydrationB.Warnings)
 		for _, hydration := range []protocol.Hydration{hydrationA, hydrationB} {
-			testassert.Require(t, warningOf(hydration.Warnings, "runtime:setup", "setup_no_model", "") != nil && warningOf(hydration.Warnings, "runtime:catalog", "incomplete_model", "") != nil && warningOf(hydration.Warnings, "runtime:agents", "invalid_agent_type", "") == nil && hydration.WarningsRevision.Revision == all.WarningsRevision.Revision && hydration.ConfigurationRevision.Generation == "1", "hydration warnings = %+v", hydration.Warnings)
+			testassert.Require(t, warningOf(hydration.Warnings, "runtime:catalog", "incomplete_model", "") != nil && warningOf(hydration.Warnings, "runtime:agents", "invalid_agent_type", "") == nil && hydration.WarningsRevision.Revision == all.WarningsRevision.Revision && hydration.ConfigurationRevision.Generation == "1", "hydration warnings = %+v", hydration.Warnings)
 		}
 		// The warning clock is independent of the Session and configuration
 		// clocks: a later report from the OTHER Session advances this

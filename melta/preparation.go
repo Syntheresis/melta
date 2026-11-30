@@ -434,15 +434,7 @@ func (p *preparation) bindModel(ctx context.Context, sel *selection) (*catalog.M
 			lastErr = fmt.Errorf("agent model %s is incomplete: %w: %w", ref.String(), catalog.ErrIncomplete, harness.ErrInvalid)
 			continue
 		}
-		key := ""
-		if env := provider.Transport.APIKeyEnv; env != "" {
-			key = sel.credentials[env].Value
-			if key == "" {
-				lastErr = fmt.Errorf("%w: %s (for provider %q): %w", config.ErrMissingEnvVar, env, provider.ID, harness.ErrInvalid)
-				continue
-			}
-		}
-		transport, err := p.concreteTransport(provider, entry, ref, key)
+		transport, err := p.concreteTransport(provider, entry, ref, sel.credentials)
 		if err != nil {
 			lastErr = err
 			continue
@@ -454,7 +446,7 @@ func (p *preparation) bindModel(ctx context.Context, sel *selection) (*catalog.M
 }
 
 // concretePrepare is the one production preparation. It consumes only the captured snapshot's inputs — the
-// catalog entry, the once-resolved credential, and the composed prompt/tool
+// catalog entry, the captured credential, and the composed prompt/tool
 // surface — and returns the durable capture plus the invocation factory
 // carrying the two constructed transports and the prepared workspace. Later
 // configuration reloads and environment changes never reach a prepared
@@ -468,28 +460,20 @@ func (p *preparation) concretePrepare(ctx context.Context, req harness.Preparati
 	// The effective compact model is one fallback chain ending at the
 	// conversation model: the configured compaction model — when it names a
 	// different model at all — must resolve in the catalog and build a
-	// transport over a resolved credential; otherwise the conversation model
-	// and its transport are kept. The recorded compact configuration is
-	// always the final effective model's.
+	// transport; otherwise the conversation model and its transport are kept.
+	// The recorded compact configuration is always the final effective
+	// model's.
 	compactRef := sel.candidate.Model
 	compactTransport := transport
 	compactCost := entry.Cost
 	if !compaction.model.IsZero() && compaction.model != sel.candidate.Model {
 		compactProvider, compactEntry, lookupErr := snapshot.catalog.Lookup(catalog.ModelRef{Provider: compaction.model.Provider, Model: compaction.model.Model})
 		if lookupErr == nil {
-			keyMissing := false
-			compactKey := ""
-			if env := compactProvider.Transport.APIKeyEnv; env != "" {
-				compactKey = sel.credentials[env].Value
-				keyMissing = compactKey == ""
-			}
-			if !keyMissing {
-				built, buildErr := p.concreteTransport(compactProvider, compactEntry, compaction.model, compactKey)
-				if buildErr == nil {
-					compactRef = compaction.model
-					compactTransport = built
-					compactCost = compactEntry.Cost
-				}
+			built, buildErr := p.concreteTransport(compactProvider, compactEntry, compaction.model, sel.credentials)
+			if buildErr == nil {
+				compactRef = compaction.model
+				compactTransport = built
+				compactCost = compactEntry.Cost
 			}
 		}
 	}
@@ -609,10 +593,19 @@ func finiteRate(v *float64) *float64 {
 type preparedTransport struct {
 	transport  *model.Transport
 	parameters model.Extra
+	keyErr     error
 }
 
-// concreteTransport constructs the fixed transport and its request-hook body defaults.
-func (p *preparation) concreteTransport(provider *catalog.Provider, entry *catalog.Model, ref model.ModelRef, apiKey string) (preparedTransport, error) {
+// concreteTransport constructs the fixed transport and its request-hook body
+// defaults. It reads the provider's API key environment variable from the
+// captured credentials once; an empty captured value keeps the built
+// transport and records the missing-key error for the attempt that would send.
+func (p *preparation) concreteTransport(provider *catalog.Provider, entry *catalog.Model, ref model.ModelRef, credentials map[string]CredentialValue) (preparedTransport, error) {
+	env := provider.Transport.APIKeyEnv
+	apiKey := ""
+	if env != "" {
+		apiKey = credentials[env].Value
+	}
 	resolved, err := p.resolveTransport(provider, entry, ref, apiKey)
 	if err != nil {
 		return preparedTransport{}, err
@@ -629,7 +622,11 @@ func (p *preparation) concreteTransport(provider *catalog.Provider, entry *catal
 			}
 		}
 	}
-	return preparedTransport{transport: transport, parameters: parameters}, nil
+	var keyErr error
+	if env != "" && apiKey == "" {
+		keyErr = fmt.Errorf("%w: %s (for provider %q)", config.ErrMissingEnvVar, env, provider.ID)
+	}
+	return preparedTransport{transport: transport, parameters: parameters, keyErr: keyErr}, nil
 }
 
 // resolveTransport builds the transport's resolved input from the captured
@@ -796,6 +793,9 @@ func (p *preparation) concreteOpener(transport, compactTransport preparedTranspo
 				return harness.RequestStage{Catalog: definitions, InitialToolNames: names, Hooks: registeredRequestHooks(current, sel, session), Release: func() { _ = current.release() }}
 			},
 			Model: func(ctx context.Context, req model.Request, parameters model.Extra) (model.Stream, error) {
+				if attemptTransport.keyErr != nil {
+					return nil, attemptTransport.keyErr
+				}
 				stream, warnings, err := attemptTransport.transport.Stream(ctx, req, parameters)
 				// The attempt's diagnostics are recorded under the admitted
 				// Session identity even when the physical request failed after

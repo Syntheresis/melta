@@ -15,7 +15,6 @@ import (
 // capability taxonomy: these constants name the Melta's own producers, and
 // every registered plugin producer is named "plugin:<registered ID>".
 const (
-	setupSource    = "runtime:setup"
 	promptSource   = "runtime:prompt"
 	catalogSource  = "runtime:catalog"
 	protocolSource = "runtime:protocol"
@@ -253,58 +252,6 @@ func equalWarnings(a, b []protocol.Warning) bool {
 // form; revision 0 is a real initialized counter's value.
 func formatWarningRevision(revision uint64) string {
 	return strconv.FormatUint(revision, 10)
-}
-
-// setupWarningKinds are the retained setup diagnostics: no provider is
-// connected, the baseline model is unset, or the baseline model is
-// unavailable because its provider is not connected or the model is
-// incomplete. The connection samples come from the candidate's own capture,
-// never a second catalog or a live environment read.
-const (
-	setupNoProviderKind      = "setup_no_provider"
-	setupNoProviderMessage   = "No provider connected — configure a provider with credentials and at least one usable model."
-	setupNoModelKind         = "setup_no_model"
-	setupNoModelMessage      = "No model is configured. Select a model to get started."
-	setupModelUnavailable    = "setup_model_unavailable"
-	unavailableModelTemplate = "Configured model %q is unavailable because its provider is not connected or the model is incomplete."
-)
-
-// setupWarnings derives the setup group from one published candidate and its
-// frozen credential observations under the retained rules: any connected
-// provider clears no_provider, and the supplied baseline model must resolve
-// to a usable (positive-window) model of a connected provider. The
-// connection samples come from the candidate's own capture, never a live
-// environment read.
-func setupWarnings(c *configuration, credentials map[string]CredentialValue) []protocol.Warning {
-	connected := func(prov *catalog.Provider) bool {
-		return catalog.ProviderConnected(prov, capturedEnvIsSet(credentials))
-	}
-	var out []protocol.Warning
-	anyConnected := false
-	for _, prov := range c.catalog.Providers {
-		if connected(prov) {
-			anyConnected = true
-			break
-		}
-	}
-	if !anyConnected {
-		out = append(out, protocol.Warning{Source: setupSource, Kind: setupNoProviderKind, Message: setupNoProviderMessage})
-	}
-	configured := c.baselineModel
-	switch {
-	case configured.IsZero():
-		out = append(out, protocol.Warning{Source: setupSource, Kind: setupNoModelKind, Message: setupNoModelMessage})
-	default:
-		available := false
-		prov, entry, lookupErr := c.catalog.LookupOrIncomplete(catalog.ModelRef{Provider: configured.Provider, Model: configured.Model})
-		if lookupErr == nil && entry.ContextWindow > 0 && connected(prov) {
-			available = true
-		}
-		if !available {
-			out = append(out, protocol.Warning{Source: setupSource, Kind: setupModelUnavailable, Message: fmt.Sprintf(unavailableModelTemplate, configured.String())})
-		}
-	}
-	return out
 }
 
 // catalogWarnings composes one catalog build warning's retained message form:
