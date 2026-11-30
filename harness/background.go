@@ -218,7 +218,7 @@ func (h *Harness) DeliverBackgroundCompletion(ctx context.Context, sessionID, co
 	if !ok {
 		return nil
 	}
-	if err := h.ctx.Err(); err != nil { // the closing Harness refuses the completion before reading the Session
+	if err := h.ctx.Err(); err != nil { // the closing Harness refuses the completion with Submit's error before reading the Session
 		h.finishBackgroundMember(owner, member)
 		return err
 	}
@@ -278,8 +278,9 @@ func (h *Harness) childCompletionSettled(c *coordinator, settledOperationID stri
 	// The pending obligation's own use covers rendering and the parent
 	// delivery, and its acquisition is the same validated access every other
 	// graph consumer takes — on the settlement context, which outlives Harness
-	// cancellation: a completion that became due is settled and delivered even
-	// though the Harness is shutting down, so the abandon branch is genuine
+	// cancellation so the child still settles and renders. The parent delivery
+	// is refused once the Harness is closing, so a due completion is never
+	// delivered during shutdown; the abandon branch covers genuine
 	// unavailability only.
 	settleCtx := context.WithoutCancel(h.ctx)
 	_, release, err := h.acquireCoordinator(settleCtx, c.sessionID)
@@ -326,9 +327,9 @@ func (h *Harness) childCompletionSettled(c *coordinator, settledOperationID stri
 	}
 	content := childCompletionContent(c.graph, info.outputLimit)
 	c.mu.Unlock()
-	// The parent-side delivery runs on the same settlement context: a
-	// canceled Harness refuses it as it refuses a message, so the completion
-	// is dropped and the child's report never reaches a closed parent.
+	// The parent-side delivery runs on the same settlement context and is
+	// refused once the Harness is closing, as a message is; the completion is
+	// dropped and the child's report never reaches a closed parent.
 	return h.DeliverBackgroundCompletion(settleCtx, parentID, info.completionID, BackgroundCompletion{
 		ID:      c.sessionID,
 		Label:   info.label,
@@ -353,20 +354,23 @@ func (h *Harness) abandonChildCompletion(parentID, completionID string) {
 }
 
 // childCompletionContent renders one settled child's parent-facing report
-// content: the joined text of the Session's last assistant entry. When the
-// latest settlement failed or was interrupted, its detail comes first,
-// followed by a newline and that text when it is not empty. The content is
-// capped at the start's requested limit; truncateCompletionText defaults a zero
-// limit to the 1 MiB bound, and a launch refuses a larger limit.
+// content: the joined text of the last assistant entry owned by the Operation
+// of the latest settlement. When that settlement failed or was interrupted,
+// its detail comes first, followed by a newline and that text when it is not
+// empty. The content is capped at the start's requested limit;
+// truncateCompletionText defaults a zero limit to the 1 MiB bound, and a
+// launch refuses a larger limit.
 func childCompletionContent(g *sessionGraph, outputLimit int) string {
 	var settlement *operationSettlementEntry
+	for i := range g.Entries {
+		if g.Entries[i].Settlement != nil {
+			settlement = g.Entries[i].Settlement
+		}
+	}
 	var assistant *assistantEntry
 	for i := range g.Entries {
 		entry := &g.Entries[i]
-		if entry.Settlement != nil {
-			settlement = entry.Settlement
-		}
-		if entry.Assistant != nil {
+		if entry.Assistant != nil && entry.Envelope.OperationID == settlement.OperationID {
 			assistant = entry.Assistant
 		}
 	}

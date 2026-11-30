@@ -1095,7 +1095,7 @@ func TestChildCompletionRendersParentFacingText(t *testing.T) {
 		{"interruption detail", OperationInterruption, "stopped", "", "stopped", nil},
 		{"interruption detail and text", OperationInterruption, "stopped", "halted", "stopped\nhalted", nil},
 		{"failure detail and text", OperationFailure, "boom", "ignored", "boom\nignored", nil},
-		{"failure after an earlier Operation's text", OperationFailure, "boom", "", "boom\nearlier", failureAfterEarlier},
+		{"failure after an earlier Operation's text", OperationFailure, "boom", "", "boom", failureAfterEarlier},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
