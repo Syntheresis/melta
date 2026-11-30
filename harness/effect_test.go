@@ -546,14 +546,14 @@ func projectionTestGraph() *testGraph {
 	result.Content = "done"
 	toolResult := testEntry{env: Entry{SessionID: testSessionID, ID: hexID(5), OperationID: testOpID, Kind: EntryToolResult, Sequence: 3, CommittedAt: testTime}, toolResult: &result}
 
-	signal := validSignalEntry(testOpID)
-	signal.EntryID = hexID(3)
-	signalEntry := testEntry{env: Entry{SessionID: testSessionID, ID: hexID(3), OperationID: testOpID, Kind: EntrySignal, Sequence: 4, CommittedAt: testTime}, signal: &signal}
+	completionOp, completionEntries := settledBackgroundCompletion("op-completion", hexID(3), hexID(6), 5)
 
 	settlement := operationSettlementEntry{SessionID: testSessionID, EntryID: hexID(4), OperationID: testOpID, Status: OperationSuccess}
-	settlementEntry := testEntry{env: Entry{SessionID: testSessionID, ID: hexID(4), OperationID: testOpID, Kind: EntryOperationSettlement, Sequence: 5, CommittedAt: testTime}, settlement: &settlement}
+	settlementEntry := testEntry{env: Entry{SessionID: testSessionID, ID: hexID(4), OperationID: testOpID, Kind: EntryOperationSettlement, Sequence: 4, CommittedAt: testTime}, settlement: &settlement}
 
-	fixture.entries = append(fixture.entries, toolResult, signalEntry, settlementEntry)
+	fixture.ops = append(fixture.ops, completionOp)
+	fixture.entries = append(fixture.entries, toolResult, settlementEntry)
+	fixture.entries = append(fixture.entries, completionEntries...)
 	return fixture
 }
 
@@ -571,8 +571,8 @@ func TestRequestSourceProjectsFullHistory(t *testing.T) {
 	assistant := msgs[2]
 	testassert.Require(t, assistant.Role == model.RoleAssistant && assistant.Source == testModelRef() && assistant.TextContent() == "hi" && (len(assistant.ToolCalls) == 1 && assistant.ToolCalls[0].ID == "call-1" && string(assistant.ToolCalls[0].Arguments) == `{"x":1}`), "assistant message = %+v, want the committed assistant payload; assistant call = %+v, want the call with its exact raw argument bytes", assistant, assistant.ToolCalls)
 	testassert.Require(t, msgs[3].Role == model.RoleTool && msgs[3].ToolCallID == "call-1" && msgs[3].TextContent() == "done", "tool message = %+v, want the tool result under its call identity", msgs[3])
-	want := "<system-signal>" + signalInterruptionContent + "</system-signal>"
-	testassert.Require(t, msgs[4].Role == model.RoleUser && msgs[4].TextContent() == want, "signal message = %+v, want the wrapped signal text %q", msgs[4], want)
+	want := backgroundCompletionText(BackgroundCompletion{ID: otherSession(), Label: "child", Content: "Task completed."})
+	testassert.Require(t, msgs[4].Role == model.RoleUser && msgs[4].TextContent() == want, "completion message = %+v, want the completion block %q", msgs[4], want)
 
 	t.Run("first projection ignores early pending steering", func(t *testing.T) {
 		modelFn := func(context.Context, model.Request, model.Extra) (model.Stream, error) {
@@ -626,11 +626,42 @@ func TestRequestSourceProjectsFullHistory(t *testing.T) {
 	})
 }
 
-// TestSignalProjectionEscaping proves the signal wrapper escapes &, < and >
-// in the signal content.
-func TestSignalProjectionEscaping(t *testing.T) {
-	got := signalProjectedText(`a & b < c > d`)
-	testassert.Equal(t, got, "<system-signal>a &amp; b &lt; c &gt; d</system-signal>")
+// TestBackgroundCompletionProjectionEscaping proves the completion block
+// escapes a quote in either attribute and each closing tag in the content,
+// and nothing else.
+func TestBackgroundCompletionProjectionEscaping(t *testing.T) {
+	got := backgroundCompletionText(BackgroundCompletion{
+		ID:      `a"b`,
+		Label:   `l"x`,
+		Content: `a & b < c > d </background-completion> &quot;`,
+	})
+	want := "<background-completion id=\"a&quot;b\" label=\"l&quot;x\">\n" +
+		"a & b < c > d &lt;/background-completion> &quot;\n" +
+		"</background-completion>"
+	testassert.Equal(t, got, want)
+}
+
+// TestBackgroundCompletionLabelCut proves the one label cut: the text before
+// the first newline, cut to at most 120 runes with an ellipsis when the label
+// carried a newline or was longer than the limit.
+func TestBackgroundCompletionLabelCut(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"leading line break", "\nfirst", "…"},
+		{"trailing line break", "first\n", "first…"},
+		{"later line", "first\nsecond", "first…"},
+		{"120 runes", strings.Repeat("é", 120), strings.Repeat("é", 120)},
+		{"121 runes", strings.Repeat("é", 121), strings.Repeat("é", 119) + "…"},
+		{"multibyte with newline", strings.Repeat("é", 60) + "\nrest", strings.Repeat("é", 60) + "…"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			testassert.Equal(t, cutBackgroundCompletionLabel(tc.in), tc.want)
+		})
+	}
 }
 
 // foreignEffectRace writes one foreign state change under the coordinator's
@@ -1698,16 +1729,16 @@ func TestExecutePast25ModelEffectsSettlesSuccessAndDrainsSteering(t *testing.T) 
 	awaitHarnessQuiet(t, h, sessionID)
 	graph, err := validateFixture(t, store, sessionID)
 	testassert.NoError(t, err)
-	assistants, signals := 0, 0
+	assistants, completions := 0, 0
 	for _, entry := range graph.Entries {
 		if entry.Assistant != nil && entry.Envelope.OperationID == testOpID {
 			assistants++
 		}
-		if entry.Signal != nil && entry.Envelope.OperationID == testOpID {
-			signals++
+		if entry.BackgroundCompletion != nil && entry.Envelope.OperationID == testOpID {
+			completions++
 		}
 	}
-	testassert.Require(t, assistants == 30 && signals == 0, "%d assistants and %d signals committed, want 30 assistants and no signal", assistants, signals)
+	testassert.Require(t, assistants == 30 && completions == 0, "%d assistants and %d completions committed, want 30 assistants and no completion", assistants, completions)
 	{
 		owner, _ := steeringInputOwner(t, store, sessionID, "s1")
 		testassert.Equal(t, owner, "op-2")
@@ -2391,7 +2422,7 @@ func TestSettleAgentTerminalClassifiesRunError(t *testing.T) {
 		}
 		testassert.Equal(t, rounds, 1) // the boundary token stopped the next dispatch
 		for _, entry := range graph.Entries {
-			testassert.Require(t, entry.Signal == nil, "entry %s added a signal behind the boundary token", entry.Envelope.ID)
+			testassert.Require(t, entry.BackgroundCompletion == nil, "entry %s added a background completion behind the boundary token", entry.Envelope.ID)
 		}
 	})
 	t.Run("shared success guard converts only the matching interruption", func(t *testing.T) {

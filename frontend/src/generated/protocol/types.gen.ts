@@ -178,7 +178,7 @@ export type WarningsRevision = {
 
 export type Health = {
     instance_id: string;
-    protocol_version: '25';
+    protocol_version: '26';
 };
 
 /**
@@ -313,7 +313,7 @@ export type CreateSessionRequest = {
 
 export type Operation = {
     operation_id: string;
-    request_kind: 'message' | 'compact';
+    request_kind: 'message' | 'compact' | 'background_completion';
     status: 'running' | 'success' | 'failure' | 'interruption';
     admitted_at: string;
     settled_at?: string;
@@ -417,14 +417,14 @@ export type AssistantItem = {
     extra?: JsonObject;
 };
 
-export type SignalItem = {
+export type BackgroundCompletionItem = {
     item_id: string;
-    kind: 'signal';
+    kind: 'background_completion';
     committed_at: string;
     operation_id?: string;
-    subtype: 'interruption' | 'background_completion';
+    id: string;
+    label: string;
     content: string;
-    related_member?: BackgroundMember;
 };
 
 export type CheckpointItem = {
@@ -469,8 +469,8 @@ export type ConversationItem = ({
 } & InputItem) | ({
     kind: 'assistant';
 } & AssistantItem) | ({
-    kind: 'signal';
-} & SignalItem) | ({
+    kind: 'background_completion';
+} & BackgroundCompletionItem) | ({
     kind: 'context_checkpoint';
 } & CheckpointItem) | ({
     kind: 'operation_end';

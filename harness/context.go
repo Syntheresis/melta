@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 
 	"github.com/Syntheresis/melta/agent"
 	"github.com/Syntheresis/melta/model"
@@ -584,22 +583,19 @@ func projectEntry(entry graphEntry) (model.Message, bool, error) {
 			Content:    []model.ContentPart{{Kind: model.PartText, Text: entry.ToolResult.Content}},
 		})
 		return msg, true, err
-	case entry.Signal != nil:
+	case entry.BackgroundCompletion != nil:
 		msg, err := model.NewMessage(model.Message{
-			Role:    model.RoleUser,
-			Content: []model.ContentPart{{Kind: model.PartText, Text: signalProjectedText(entry.Signal.Content)}},
+			Role: model.RoleUser,
+			Content: []model.ContentPart{{Kind: model.PartText, Text: backgroundCompletionText(BackgroundCompletion{
+				ID:      entry.BackgroundCompletion.ID,
+				Label:   entry.BackgroundCompletion.Label,
+				Content: entry.BackgroundCompletion.Content,
+			})}},
 		})
 		return msg, true, err
 	default:
 		return model.Message{}, false, nil
 	}
-}
-
-// signalProjectedText renders one signal's fixed content inside the retained
-// system-signal text wrapper; the typed signal payload stays the canonical
-// origin and subtype authority.
-func signalProjectedText(content string) string {
-	return "<system-signal>" + strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;").Replace(content) + "</system-signal>"
 }
 
 // Interrupt interrupts one Session's execution, keyed on the durable state:

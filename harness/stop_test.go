@@ -240,25 +240,24 @@ func waitStopCallers(t *testing.T, wg *sync.WaitGroup) {
 	}
 }
 
-// runtimeInputText reads the first runtime-origin input entry's text straight
-// from durable storage. Graph validation is deliberately skipped: its
+// runtimeInputTextRaw reads the latest background completion entry's content
+// straight from durable storage. Graph validation is deliberately skipped: its
 // registers-then-entries reads can tear against a concurrent settlement
 // commit and report a committed Operation as corrupt.
 func runtimeInputTextRaw(t *testing.T, store *graphStorage, sessionID string) string {
 	t.Helper()
 	store.mu.Lock()
 	defer store.mu.Unlock()
-	for _, env := range store.entries[sessionID] {
-		if env.Kind != EntryInput {
+	for i := len(store.entries[sessionID]) - 1; i >= 0; i-- {
+		env := store.entries[sessionID][i]
+		if env.Kind != EntryBackgroundCompletion {
 			continue
 		}
-		ie, err := decodeInputEntry(env)
-		testassert.Require(t, err == nil, "decode input entry %s: %v", env.ID, err)
-		if ie.Origin == InputOriginRuntime {
-			return ie.Content[0].Text
-		}
+		v, err := decodeBackgroundCompletionEntry(env)
+		testassert.Require(t, err == nil, "decode background completion entry %s: %v", env.ID, err)
+		return v.Content
 	}
-	t.Fatalf("session %q carries no runtime-origin input entry", sessionID)
+	t.Fatalf("session %q carries no background completion entry", sessionID)
 	return ""
 }
 
@@ -337,7 +336,7 @@ func newStopTree(t *testing.T) *stopTree {
 	}
 	completions := map[string]string{}
 	stopper := &gatedJobStopper{deliver: func(sessionID, jobID string) {
-		h.DeliverBackgroundCompletion(context.Background(), sessionID, completions[jobID], "job done")
+		h.DeliverBackgroundCompletion(context.Background(), sessionID, completions[jobID], BackgroundCompletion{ID: jobID, Label: "job", Content: "job done"})
 	}}
 	h.deps.Jobs = stopper
 	if err := h.StartJob(context.Background(), root, jobFixtureID, func(_ context.Context, completionID string) error {
@@ -437,9 +436,16 @@ func TestStopRootStopsMembersAndReopens(t *testing.T) {
 	// two completions may commit in either order; the set is what survives.
 	texts := inputTexts(t, tree.store, tree.root)
 	sort.Strings(texts)
-	want := []string{"Session " + tree.child + ": interruption", "hello", "job done", "queued-msg"}
-	sort.Strings(want)
-	testassert.Require(t, reflect.DeepEqual(texts, want), "root entries = %q, want the surviving buffers delivered", texts)
+	testassert.Require(t, reflect.DeepEqual(texts, []string{"hello", "queued-msg"}), "root inputs = %q, want the surviving buffers delivered", texts)
+	completions := storedCompletions(t, tree.store, tree.root)
+	var contents []string
+	for _, completion := range completions {
+		contents = append(contents, completion.Content)
+	}
+	sort.Strings(contents)
+	wantCompletions := []string{executionInterruptedDetail, "job done"}
+	sort.Strings(wantCompletions)
+	testassert.Require(t, reflect.DeepEqual(contents, wantCompletions), "root completions = %q, want the child and job reports", contents)
 	// Each delivered completion owns its own Operation: op-1 keeps exactly its
 	// admitted input and the completions arrive through ordinary admission.
 	rootGraph, err := validateFixture(t, tree.store, tree.root)
@@ -453,10 +459,11 @@ func TestStopRootStopsMembersAndReopens(t *testing.T) {
 			testassert.Equal(t, entry.Envelope.OperationID, "op-1")
 		case "queued-msg":
 			testassert.Equal(t, entry.Envelope.OperationID, "op-2")
-		default:
-			if entry.Envelope.OperationID == "op-1" || entry.Input.Origin != InputOriginRuntime {
-				t.Fatalf("completion input %q owned by %q (%q), want its own successor Operation with runtime origin", entry.Input.Content[0].Text, entry.Envelope.OperationID, entry.Input.Origin)
-			}
+		}
+	}
+	for _, entry := range rootGraph.Entries {
+		if entry.BackgroundCompletion != nil {
+			testassert.Require(t, entry.Envelope.OperationID != "" && entry.Envelope.OperationID != "op-1" && entry.Envelope.OperationID != "op-2", "completion %s owned by %q, want its own successor Operation", entry.Envelope.ID, entry.Envelope.OperationID)
 		}
 	}
 }
@@ -518,7 +525,7 @@ func TestDirectStopPreservesOwnedSessionWork(t *testing.T) {
 	}
 	{
 		got := runtimeInputTextRaw(t, store, root)
-		testassert.Equal(t, got, "Session "+child+": interruption")
+		testassert.Equal(t, got, executionInterruptedDetail)
 	}
 }
 
@@ -636,10 +643,7 @@ func TestStopGatedLaunchWaitsForMaterialization(t *testing.T) {
 	}
 	{
 		got := runtimeInputTextRaw(t, store, testSessionID)
-		testassert.Require(t, got != "", "parent runtime input = %q, want the child completion delivered", got)
-	}
-	if len(storedSignals(t, store, testSessionID)) != 0 {
-		t.Fatalf("parent signals = %+v, want the idle parent's admission delivery, not a signal", storedSignals(t, store, testSessionID))
+		testassert.Require(t, got != "", "parent completion = %q, want the child completion delivered", got)
 	}
 }
 
@@ -716,7 +720,7 @@ func TestStopRacingStartSettlesWithoutStarting(t *testing.T) {
 	}
 	{
 		got := runtimeInputTextRaw(t, store, testSessionID)
-		testassert.Equal(t, got, "Session "+childID+": interruption")
+		testassert.Equal(t, got, executionInterruptedDetail)
 	}
 }
 
@@ -758,7 +762,7 @@ func TestOwnerStopAfterHandoffBeforeFirstInstallation(t *testing.T) {
 	testassert.NoError(t, stopResult(t, stopDone))
 	testassert.Equal(t, opened.Load(), int32(0))
 	testassert.Equal(t, settledOperation(t, store, childID, "child-op-1").State.Status, OperationInterruption)
-	testassert.Equal(t, runtimeInputTextRaw(t, store, testSessionID), "Session "+childID+": interruption")
+	testassert.Equal(t, runtimeInputTextRaw(t, store, testSessionID), executionInterruptedDetail)
 }
 
 func TestRejectedLaunchCompletionWaitsForLiveDescendant(t *testing.T) {
@@ -789,7 +793,7 @@ func TestRejectedLaunchCompletionWaitsForLiveDescendant(t *testing.T) {
 	jobGate, arrived := make(chan struct{}), make(chan struct{})
 	var completion string
 	h.deps.Jobs = &gatedJobStopper{gate: jobGate, arrived: arrived, deliver: func(sessionID, _ string) {
-		_ = h.DeliverBackgroundCompletion(context.Background(), sessionID, completion, "job done")
+		_ = h.DeliverBackgroundCompletion(context.Background(), sessionID, completion, BackgroundCompletion{ID: jobFixtureID, Label: "job", Content: "job done"})
 	}}
 	testassert.NoError(t, h.StartJob(context.Background(), childID, jobFixtureID, func(_ context.Context, id string) error {
 		completion = id
@@ -810,7 +814,7 @@ func TestRejectedLaunchCompletionWaitsForLiveDescendant(t *testing.T) {
 	testassert.Require(t, live, "member ended before its descendant")
 	close(jobGate)
 	testassert.NoError(t, stopResult(t, stopped))
-	testassert.Equal(t, runtimeInputTextRaw(t, store, testSessionID), "Session "+childID+": interruption")
+	testassert.Equal(t, runtimeInputTextRaw(t, store, testSessionID), executionInterruptedDetail)
 }
 
 func TestDirectGroupAndOwnerMemberStopsOverlap(t *testing.T) {
@@ -842,7 +846,7 @@ func TestDirectGroupAndOwnerMemberStopsOverlap(t *testing.T) {
 			arrived := make(chan struct{})
 			var completion string
 			h.deps.Jobs = &gatedJobStopper{gate: gate, arrived: arrived, deliver: func(sessionID, _ string) {
-				_ = h.DeliverBackgroundCompletion(context.Background(), sessionID, completion, "job done")
+				_ = h.DeliverBackgroundCompletion(context.Background(), sessionID, completion, BackgroundCompletion{ID: jobFixtureID, Label: "job", Content: "job done"})
 			}}
 			testassert.NoError(t, h.StartJob(context.Background(), child, jobFixtureID, func(_ context.Context, id string) error {
 				completion = id
@@ -906,7 +910,7 @@ func TestStopChildJoinsReservationAndRun(t *testing.T) {
 	parentC.mu.Unlock()
 	testassert.NoError(t, err)
 	childC.mu.Lock()
-	childC.pendingCompletion = &launchInfo{completionID: member.completionID, outputLimit: 1024, report: true}
+	childC.pendingCompletion = &launchInfo{completionID: member.completionID, label: "child", outputLimit: 1024, report: true}
 	childC.mu.Unlock()
 	release, err := h.reserve(context.Background(), childC)
 	testassert.NoError(t, err)
@@ -957,7 +961,7 @@ func TestStopChildWaitsForLiveJobDelivery(t *testing.T) {
 	gate := make(chan struct{})
 	completions := map[string]string{}
 	stopper := &gatedJobStopper{gate: gate, deliver: func(sessionID, jobID string) {
-		h.DeliverBackgroundCompletion(context.Background(), sessionID, completions[jobID], "job done")
+		h.DeliverBackgroundCompletion(context.Background(), sessionID, completions[jobID], BackgroundCompletion{ID: jobID, Label: "job", Content: "job done"})
 	}}
 	h.deps.Jobs = stopper
 	{
@@ -982,7 +986,7 @@ func TestStopChildWaitsForLiveJobDelivery(t *testing.T) {
 	go func() { stopDone <- h.Stop(context.Background(), root) }()
 	awaitStopInterval(t, cachedCoordinator(t, h, child), stopDone)
 	{
-		signals := storedSignals(t, store, root)
+		signals := storedCompletions(t, store, root)
 		testassert.Equal(t, len(signals), 0)
 	}
 	select {
@@ -998,14 +1002,11 @@ func TestStopChildWaitsForLiveJobDelivery(t *testing.T) {
 	}
 	{
 		got := runtimeInputTextRaw(t, store, root)
-		testassert.Equal(t, got, "Session "+child+": interruption")
-	}
-	if len(storedSignals(t, store, root)) != 0 {
-		t.Fatalf("parent signals = %+v, want the idle parent's admission delivery, not a signal", storedSignals(t, store, root))
+		testassert.Equal(t, got, executionInterruptedDetail)
 	}
 	{
-		signals := storedSignals(t, store, child)
-		testassert.Require(t, len(signals) == 1 && signals[0].Content == "job done", "child signals = %+v, want the job's closed-delivery signal", signals)
+		completions := storedCompletions(t, store, child)
+		testassert.Require(t, len(completions) == 0, "child completions = %+v, want the stopping member's job completion dropped", completions)
 	}
 	select {
 	case <-membership:
@@ -1057,7 +1058,7 @@ func TestStopConcurrentCallersJoinSameError(t *testing.T) {
 	gate := make(chan struct{})
 	completions := map[string]string{}
 	stopper := &gatedJobStopper{gate: gate, deliver: func(sessionID, jobID string) {
-		h.DeliverBackgroundCompletion(context.Background(), sessionID, completions[jobID], "job done")
+		h.DeliverBackgroundCompletion(context.Background(), sessionID, completions[jobID], BackgroundCompletion{ID: jobID, Label: "job", Content: "job done"})
 	}}
 	h.deps.Jobs = stopper
 	{
@@ -1119,8 +1120,8 @@ func TestStopConcurrentCallersJoinSameError(t *testing.T) {
 	testassert.Require(t, errors.As(err, &corrupt), "joined error = %v, want the corruption class", err)
 	waitMemberDone(t, member) // claim-finished without delivery
 	{
-		signals := storedSignals(t, store, testSessionID)
-		testassert.Require(t, len(signals) == 0, "root signals = %+v, want no delivery from the claim-finished child", signals)
+		completions := storedCompletions(t, store, testSessionID)
+		testassert.Require(t, len(completions) == 1 && completions[0].Content == "job done", "root completions = %+v, want only the root's own job report", completions)
 	}
 	{
 		stopped := stopper.stopped
@@ -1159,7 +1160,7 @@ func TestStopReportsChildErrorAndWaitsForNaturalDelivery(t *testing.T) {
 		testassert.Require(t, errors.As(err, &corrupt), "Stop = %v, want the collected corruption error", err)
 		waitMemberDone(t, member)
 		{
-			signals := storedSignals(t, store, testSessionID)
+			signals := storedCompletions(t, store, testSessionID)
 			testassert.Require(t, len(signals) == 0, "root signals = %+v, want no delivery", signals)
 		}
 	})
@@ -1190,7 +1191,7 @@ func TestStopReportsChildErrorAndWaitsForNaturalDelivery(t *testing.T) {
 		store.mu.Unlock()
 		childC := leaseCoordinator(t, h, completionChildID)
 		childC.mu.Lock()
-		childC.pendingCompletion = &launchInfo{completionID: member.completionID, outputLimit: 1024, report: true}
+		childC.pendingCompletion = &launchInfo{completionID: member.completionID, label: "child", outputLimit: 1024, report: true}
 		childC.mu.Unlock()
 		h.childCompletionSettled(childC, "") // the settled child's completion delivers on its own
 
@@ -1199,7 +1200,7 @@ func TestStopReportsChildErrorAndWaitsForNaturalDelivery(t *testing.T) {
 		waitMemberDone(t, member)
 		{
 			got := runtimeInputTextRaw(t, store, testSessionID)
-			testassert.Equal(t, got, "Session "+completionChildID+": success")
+			testassert.Equal(t, got, "")
 		}
 	})
 }
@@ -1217,7 +1218,7 @@ func TestStopRootRejectsStartWhileStopping(t *testing.T) {
 	gate := make(chan struct{})
 	completions := map[string]string{}
 	stopper := &gatedJobStopper{gate: gate, deliver: func(sessionID, jobID string) {
-		h.DeliverBackgroundCompletion(context.Background(), sessionID, completions[jobID], "job done")
+		h.DeliverBackgroundCompletion(context.Background(), sessionID, completions[jobID], BackgroundCompletion{ID: jobID, Label: "job", Content: "job done"})
 	}}
 	h.deps.Jobs = stopper
 	{
@@ -1261,7 +1262,7 @@ func TestStopRootRejectsStartWhileStopping(t *testing.T) {
 	}
 	waitQuiet(t, c) // the retiring run releases before the second delivery resolves its mode
 	{
-		err := h.DeliverBackgroundCompletion(context.Background(), root, completion2, "job done")
+		err := h.DeliverBackgroundCompletion(context.Background(), root, completion2, BackgroundCompletion{ID: "feedface", Label: "job", Content: "job done"})
 		testassert.NoError(t, err)
 	}
 	watch.next() // the second kill-completion admission
@@ -1302,7 +1303,7 @@ func TestStopHeldPreparationRegistersAfterReopen(t *testing.T) {
 	gate := make(chan struct{})
 	completions := map[string]string{}
 	stopper := &gatedJobStopper{gate: gate, deliver: func(sessionID, jobID string) {
-		h.DeliverBackgroundCompletion(context.Background(), sessionID, completions[jobID], "job done")
+		h.DeliverBackgroundCompletion(context.Background(), sessionID, completions[jobID], BackgroundCompletion{ID: jobID, Label: "job", Content: "job done"})
 	}}
 	h.deps.Jobs = stopper
 	{

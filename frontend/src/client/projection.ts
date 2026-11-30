@@ -168,7 +168,7 @@ export function itemID(item: ConversationItem): string {
   switch (candidate.kind) {
     case 'input':
     case 'assistant':
-    case 'signal':
+    case 'background_completion':
     case 'context_checkpoint':
     case 'operation_end':
       if (typeof candidate.item_id !== 'string' || candidate.item_id === '') {

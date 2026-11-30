@@ -209,11 +209,11 @@ type scriptBackground struct {
 	startErr error
 }
 
-func (b scriptBackground) StartJob(ctx context.Context, _ string, spawn func(context.Context, func(string) error) error) error {
+func (b scriptBackground) StartJob(ctx context.Context, _ string, spawn func(context.Context, func(harness.BackgroundCompletion) error) error) error {
 	if b.startErr != nil {
 		return b.startErr
 	}
-	return spawn(ctx, func(string) error { return nil })
+	return spawn(ctx, func(harness.BackgroundCompletion) error { return nil })
 }
 
 // harnessBackground is the production-shaped BackgroundServices over the
@@ -225,10 +225,10 @@ type harnessBackground struct {
 	delivered chan struct{}
 }
 
-func (b *harnessBackground) StartJob(ctx context.Context, jobID string, spawn func(context.Context, func(string) error) error) error {
+func (b *harnessBackground) StartJob(ctx context.Context, jobID string, spawn func(context.Context, func(harness.BackgroundCompletion) error) error) error {
 	return b.h.StartJob(ctx, b.sessionID, jobID, func(ctx context.Context, completionID string) error {
-		return spawn(ctx, func(content string) error {
-			err := b.h.DeliverBackgroundCompletion(context.Background(), b.sessionID, completionID, content)
+		return spawn(ctx, func(completion harness.BackgroundCompletion) error {
+			err := b.h.DeliverBackgroundCompletion(context.Background(), b.sessionID, completionID, completion)
 			if err == nil {
 				select {
 				case b.delivered <- struct{}{}:
@@ -1158,13 +1158,18 @@ func TestBackgroundJobEnvironmentScrubsManagedKey(t *testing.T) {
 	testassert.Require(t, !strings.Contains(output, "managed-secret"), "job output %q carries the managed key", output)
 }
 
-// completionTextIn returns the first completion text carried by a model
-// request's conversation messages.
+// completionTextIn returns the first completion block's content carried by a
+// model request's conversation messages.
 func completionTextIn(req model.Request) string {
 	for _, msg := range req.Messages {
 		for _, part := range msg.Content {
-			if part.Kind == model.PartText && strings.Contains(part.Text, "Background process ") && strings.Contains(part.Text, " finished: ") {
-				return part.Text
+			if part.Kind != model.PartText || !strings.HasPrefix(part.Text, "<background-completion") {
+				continue
+			}
+			start := strings.Index(part.Text, "\n")
+			end := strings.LastIndex(part.Text, "\n</background-completion>")
+			if start >= 0 && end > start {
+				return part.Text[start+1 : end]
 			}
 		}
 	}
@@ -1248,17 +1253,18 @@ func TestBackgroundStartRealProcessDeliversTruncatedSteeringCompletion(t *testin
 	testassert.NoError(t, err)
 	found := false
 	for _, entry := range entries {
-		if entry.Kind != harness.EntryInput || !strings.Contains(string(entry.Payload), "Background process ") {
+		if entry.Kind != harness.EntryBackgroundCompletion || !strings.Contains(string(entry.Payload), "Background process ") {
 			continue
 		}
 		var wire struct {
-			Origin string `json:"origin"`
+			ID      string `json:"id"`
+			Content string `json:"content"`
 		}
 		testassert.NoError(t, json.Unmarshal(entry.Payload, &wire))
-		testassert.Equal(t, wire.Origin, "runtime")
+		testassert.Require(t, wire.ID == jobID && strings.Contains(wire.Content, "Background process "+jobID), "completion entry = %+v, want the job %s", wire, jobID)
 		found = true
 	}
-	testassert.Require(t, found, "no runtime-origin input entry carries the delivered completion")
+	testassert.Require(t, found, "no background completion entry carries the delivered completion")
 }
 
 // reserveAndStart seeds one real background job on the composed capability.

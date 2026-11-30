@@ -66,17 +66,22 @@ func (m *nativeModel) serve(w http.ResponseWriter, r *http.Request) {
 	m.mu.Unlock()
 	var wave *nativeWave
 	// The native task prompt and root input carry the wave, not a synthetic
-	// Session router or execution-preparation replacement.
+	// Session router or execution-preparation replacement. Only the latest
+	// user message counts: a successor Operation's queued caller input and a
+	// completion block's label never replay an earlier wave.
+	lastUser := ""
 	for i := len(request.Messages) - 1; i >= 0; i-- {
-		msg := request.Messages[i]
-		if msg.Role == "user" && strings.Contains(string(msg.Content), "native wave ") {
-			for n, candidate := range m.waves {
-				if strings.Contains(string(msg.Content), fmt.Sprintf("native wave %d", n)) {
-					wave = candidate
-					break
-				}
-			}
+		if request.Messages[i].Role == "user" {
+			lastUser = string(request.Messages[i].Content)
 			break
+		}
+	}
+	if strings.Contains(lastUser, "native wave ") && !strings.Contains(lastUser, "background-completion") {
+		for n, candidate := range m.waves {
+			if strings.Contains(lastUser, fmt.Sprintf("native wave %d", n)) {
+				wave = candidate
+				break
+			}
 		}
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -434,6 +439,7 @@ func TestCoordinatedHostsNativeWorkDepartureAndOwnerRepair(t *testing.T) {
 		recvBounded(t, waves[n].childArrived)
 		recvBounded(t, waves[n].rootArrived)
 		fifo := openNativeFIFO(t, waves[n].fifo)
+		awaitNative(t, rootRead, func(h protocol.Hydration) bool { return len(h.Background) == 2 })
 		terminal.send(t, "\x14queued caller input")
 		h := awaitNative(t, rootRead, func(h protocol.Hydration) bool {
 			return h.ActiveOperation != nil && len(h.Background) == 2 && len(h.Pending.Queued) == 1
@@ -518,8 +524,7 @@ func TestCoordinatedHostsNativeWorkDepartureAndOwnerRepair(t *testing.T) {
 	converged := awaitNative(t, rootRead, func(h protocol.Hydration) bool {
 		completions := 0
 		for _, item := range h.Conversation.Items {
-			input, err := item.AsInputItem()
-			if err == nil && input.Origin == protocol.InputOriginRuntime {
+			if kind, err := item.Discriminator(); err == nil && kind == "background_completion" {
 				completions++
 			}
 		}
@@ -537,15 +542,12 @@ func TestCoordinatedHostsNativeWorkDepartureAndOwnerRepair(t *testing.T) {
 	testassert.Require(t, admitted, "queued caller did not become its successful Operation")
 	jobCompleted := false
 	for _, item := range converged.Conversation.Items {
-		input, err := item.AsInputItem()
+		completion, err := item.AsBackgroundCompletionItem()
 		if err != nil {
 			continue
 		}
-		for _, part := range input.Content {
-			text, err := part.AsTextPart()
-			if err == nil && strings.Contains(text.Text, "finished: completed, exit code 0.") && strings.HasSuffix(text.Text, "Output:\nnative job done") {
-				jobCompleted = true
-			}
+		if strings.Contains(completion.Content, "finished: completed, exit code 0.") && strings.HasSuffix(completion.Content, "Output:\nnative job done") {
+			jobCompleted = true
 		}
 	}
 	testassert.Require(t, jobCompleted, "native Job did not publish its successful process completion")

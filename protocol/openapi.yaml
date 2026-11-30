@@ -7,7 +7,7 @@
 openapi: "3.0.3"
 info:
   title: melta-protocol
-  version: "25"
+  version: "26"
 servers:
   - url: "http://127.0.0.1"
 # Every path requires the bearer credential; it is declared once here and
@@ -1205,7 +1205,7 @@ components:
         protocol_version:
           type: string
           enum:
-            - "25"
+            - "26"
     Scope:
       description: >
         One SSE event's applicable scope, discriminated by kind. Every
@@ -1540,6 +1540,7 @@ components:
           enum:
             - message
             - compact
+            - background_completion
         status:
           type: string
           enum:
@@ -1785,14 +1786,15 @@ components:
             $ref: "#/components/schemas/ToolCallView"
         extra:
           $ref: "#/components/schemas/JSONObject"
-    SignalItem:
+    BackgroundCompletionItem:
       type: object
       additionalProperties: false
       required:
         - item_id
         - kind
         - committed_at
-        - subtype
+        - id
+        - label
         - content
       properties:
         item_id:
@@ -1800,21 +1802,18 @@ components:
         kind:
           type: string
           enum:
-            - signal
+            - background_completion
         committed_at:
           type: string
           format: date-time
         operation_id:
           type: string
-        subtype:
+        id:
           type: string
-          enum:
-            - interruption
-            - background_completion
+        label:
+          type: string
         content:
           type: string
-        related_member:
-          $ref: "#/components/schemas/BackgroundMember"
     CheckpointItem:
       type: object
       additionalProperties: false
@@ -1924,7 +1923,7 @@ components:
       oneOf:
         - $ref: "#/components/schemas/InputItem"
         - $ref: "#/components/schemas/AssistantItem"
-        - $ref: "#/components/schemas/SignalItem"
+        - $ref: "#/components/schemas/BackgroundCompletionItem"
         - $ref: "#/components/schemas/CheckpointItem"
         - $ref: "#/components/schemas/OperationEndItem"
       discriminator:
@@ -1932,7 +1931,7 @@ components:
         mapping:
           input: "#/components/schemas/InputItem"
           assistant: "#/components/schemas/AssistantItem"
-          signal: "#/components/schemas/SignalItem"
+          background_completion: "#/components/schemas/BackgroundCompletionItem"
           context_checkpoint: "#/components/schemas/CheckpointItem"
           operation_end: "#/components/schemas/OperationEndItem"
     ConversationPage:

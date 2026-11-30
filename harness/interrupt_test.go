@@ -138,7 +138,8 @@ func TestInterruptBlockedForegroundToolSettlesRealResult(t *testing.T) {
 	testassert.Equal(t, calls, 2)
 	{
 		got := strings.Join(textsOf(reqs[1]), "|")
-		testassert.Require(t, strings.Contains(got, "steer"), "the steering admission's request = %q, want the steering text at its own model boundary", got)
+		want := "system|hello|done|tool canceled|Tool call interrupted.|steer"
+		testassert.Equal(t, got, want)
 	}
 	{
 		got := strings.Join(entryTexts(t, store, session), ",")

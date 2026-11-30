@@ -307,7 +307,7 @@ func TestObservationJobMemberCurrentPairAndInternalSilence(t *testing.T) {
 				return
 			}
 			if err := bg.r.withHarness(ctx, func(ctx context.Context, h *harness.Harness) error {
-				return h.DeliverBackgroundCompletion(ctx, session, id, "job output")
+				return h.DeliverBackgroundCompletion(ctx, session, id, harness.BackgroundCompletion{ID: "deadbeef", Label: "job", Content: "job output"})
 			}); err != nil {
 				bg.t.Errorf("cleanup delivery: %v", err)
 			}
@@ -375,7 +375,7 @@ func TestObservationJobMemberCurrentPairAndInternalSilence(t *testing.T) {
 		deliverID := completionID
 		completionMu.Unlock()
 		testassert.NoError(t, bg.r.withHarness(ctx, func(ctx context.Context, h *harness.Harness) error {
-			return h.DeliverBackgroundCompletion(ctx, session, deliverID, "job output")
+			return h.DeliverBackgroundCompletion(ctx, session, deliverID, harness.BackgroundCompletion{ID: "deadbeef", Label: "job", Content: "job output"})
 		}))
 		deadline := time.Now().Add(10 * time.Second)
 		finishPair := protocol.SessionRevision{}

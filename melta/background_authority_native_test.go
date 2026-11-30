@@ -41,6 +41,7 @@ func (p *bridgeChildProbe) run(ctx context.Context, call extension.ToolCall) (ex
 		Inputs:       harness.SessionInputs{Model: &modelRef},
 		InitialState: harness.SessionStateValue(`{"agent":"secondary"}`),
 		Input:        []model.ContentPart{{Kind: model.PartText, Text: "child work"}},
+		Label:        "child work",
 		Report:       true,
 		OutputLimit:  15360,
 	}

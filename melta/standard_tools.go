@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Syntheresis/melta/extension"
 	"github.com/Syntheresis/melta/harness"
 	"github.com/Syntheresis/melta/internal/cmdoutput"
 	"github.com/Syntheresis/melta/internal/config"
@@ -117,6 +118,9 @@ func (in *standardTools) settings(inv Invocation) (toolSettings, error) {
 // The handle is opened per call, shared by that call's sub-operations, and
 // not retained.
 func (in *standardTools) openCodeGroup(tc ToolContext) (*snapshot.CodeStore, error) {
+	if tc.AdmittedEntry.EntryID == "" { // no turn entry: the Session alone reaches the tools, and a file change fails closed
+		return nil, extension.ErrClosed
+	}
 	directory := filepath.Join(in.dataDir, "code", tc.AdmittedEntry.SessionID, tc.AdmittedEntry.EntryID)
 	return snapshot.OpenCodeStore(directory)
 }
@@ -297,7 +301,7 @@ func (t runCommandTool) backgroundOutcome(ctx context.Context, callID, command s
 	t.toolOutput.register(sessionID, tc.OperationID, callID, func() string {
 		return jobsInst.Preview(sessionID, jobID)
 	})
-	err = tc.Background.StartJob(ctx, jobID, func(ctx context.Context, deliver func(string) error) error {
+	err = tc.Background.StartJob(ctx, jobID, func(ctx context.Context, deliver func(harness.BackgroundCompletion) error) error {
 		// The environment resolves at the admitted start handoff, and the
 		// exact slice is the job process's environment; a
 		// nil snapshot fails the start instead of inheriting ambient secrets.
@@ -314,7 +318,7 @@ func (t runCommandTool) backgroundOutcome(ctx context.Context, callID, command s
 			Env:        env,
 			Config:     tc.Invocation.jobsSettings(),
 			OnExit: func(er jobs.ExitResult) {
-				_ = deliver(legacyCompletionText(er)) // terminal for the job's completion; the exit callback has nowhere to propagate
+				_ = deliver(harness.BackgroundCompletion{ID: jobID, Label: command, Content: legacyCompletionText(er)}) // terminal for the job's completion; the exit callback has nowhere to propagate
 				t.toolOutput.remove(sessionID, tc.OperationID, callID)
 			},
 			OnChange: func() {

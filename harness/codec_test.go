@@ -146,26 +146,16 @@ func validToolResultEntry(operationID string) toolResultEntry {
 	}
 }
 
-func validSignalEntry(operationID string) signalEntry {
-	return signalEntry{
-		SessionID:        testSessionID,
-		EntryID:          testEntryID,
-		OperationID:      operationID,
-		Signal:           SignalInterruption,
-		RelatedOperation: &operationRef{SessionID: testSessionID, OperationID: testOpID},
-		Content:          signalInterruptionContent,
-	}
-}
-
-// validBackgroundCompletionEntry returns one valid operationless
-// background_completion signal entry recording a child member's completion.
-func validBackgroundCompletionEntry() signalEntry {
-	return signalEntry{
-		SessionID:     testSessionID,
-		EntryID:       testEntryID,
-		Signal:        SignalBackgroundCompletion,
-		RelatedMember: &relatedMember{Kind: "session", ID: otherSession()},
-		Content:       "Task completed.",
+// validBackgroundCompletionEntry returns one valid background completion
+// entry; an empty operation identity is the copied fork-prefix shape.
+func validBackgroundCompletionEntry(operationID string) backgroundCompletionEntry {
+	return backgroundCompletionEntry{
+		SessionID:   testSessionID,
+		EntryID:     testEntryID,
+		OperationID: operationID,
+		ID:          otherSession(),
+		Label:       "child",
+		Content:     "Task completed.",
 	}
 }
 
@@ -320,12 +310,12 @@ func TestEntryPayloadRoundTrip(t *testing.T) {
 			decode: func(env Entry) error { _, err := decodeToolResultEntry(env); return err },
 		},
 		{
-			name: "signal",
-			env:  Entry{SessionID: testSessionID, ID: testEntryID, OperationID: testOpID, Kind: EntrySignal, Sequence: 1, CommittedAt: testTime},
+			name: "background_completion",
+			env:  Entry{SessionID: testSessionID, ID: testEntryID, OperationID: testOpID, Kind: EntryBackgroundCompletion, Sequence: 1, CommittedAt: testTime},
 			encode: func() (json.RawMessage, error) {
-				return encodeSignalEntry(validSignalEntry(testOpID))
+				return encodeBackgroundCompletionEntry(validBackgroundCompletionEntry(testOpID))
 			},
-			decode: func(env Entry) error { _, err := decodeSignalEntry(env); return err },
+			decode: func(env Entry) error { _, err := decodeBackgroundCompletionEntry(env); return err },
 		},
 		{
 			name: "operation_settlement",
@@ -428,11 +418,13 @@ func TestEntryPayloadRejectsInvalidWire(t *testing.T) {
 			decode:     func(env Entry) error { _, err := decodeToolResultEntry(env); return err },
 		},
 		{
-			name:       "signal",
-			container:  "related_operation",
-			wrongValue: json.RawMessage(`[]`),
-			payload:    func() (json.RawMessage, error) { return encodeSignalEntry(validSignalEntry(testOpID)) },
-			decode:     func(env Entry) error { _, err := decodeSignalEntry(env); return err },
+			name:       "background_completion",
+			container:  "label",
+			wrongValue: json.RawMessage(`0`),
+			payload: func() (json.RawMessage, error) {
+				return encodeBackgroundCompletionEntry(validBackgroundCompletionEntry(testOpID))
+			},
+			decode: func(env Entry) error { _, err := decodeBackgroundCompletionEntry(env); return err },
 		},
 		{
 			name:       "operation_settlement",
@@ -569,6 +561,19 @@ func TestRegisterPayloadRoundTrip(t *testing.T) {
 	testassert.NoError(t, err)
 	testassert.Require(t, decodedOp.Revision == 3 && decodedOp.Admission.SessionID == operation.Admission.SessionID && decodedOp.Admission.OperationID == operation.Admission.OperationID && reflect.DeepEqual(decodedOp.Admission.Inputs, operation.Admission.Inputs) && decodedOp.Admission.AdmittedAt.Equal(operation.Admission.AdmittedAt) && decodedOp.State.Status == operation.State.Status && len(decodedOp.State.PendingToolCalls) == len(operation.State.PendingToolCalls), "decoded operation register does not round-trip: %+v", decodedOp)
 	testassert.Require(t, !strings.Contains(string(opRaw), `"revision"`), "revision leaked into the operation payload: %s", opRaw)
+
+	// The background_completion kind round-trips with no admitted entry and
+	// omits the member from its wire payload.
+	completion := validOperationRecord()
+	completion.Admission.RequestKind = RequestKindBackgroundCompletion
+	completion.Admission.AdmittedEntry = EntryRef{}
+	completionRaw, err := encodeOperationRegister(completion)
+	testassert.NoError(t, err)
+	completionReg := Register{Key: RegisterKey{SessionID: testSessionID, Kind: RegisterOperation, OperationID: testOpID}, Revision: 4, Payload: completionRaw}
+	decodedCompletion, err := decodeOperationRegister(completionReg)
+	testassert.NoError(t, err)
+	testassert.Require(t, decodedCompletion.Admission.RequestKind == RequestKindBackgroundCompletion && decodedCompletion.Admission.AdmittedEntry == (EntryRef{}), "decoded background completion register = %+v, want the kind with no admitted entry", decodedCompletion.Admission)
+	testassert.Require(t, !strings.Contains(string(completionRaw), `"admitted_entry"`), "background completion admission carried admitted_entry: %s", completionRaw)
 }
 
 func TestAgentInputsCanonicalModelInRegisters(t *testing.T) {
@@ -1258,16 +1263,16 @@ func TestCodecRejectsInvalidValues(t *testing.T) {
 			_, err := encodeToolResultEntry(v)
 			return err
 		}},
-		{"removed continuation signal", func() error {
-			v := validSignalEntry(testOpID)
-			v.Signal = SignalKind("model_failure_continuation")
-			_, err := encodeSignalEntry(v)
+		{"background completion empty id", func() error {
+			v := validBackgroundCompletionEntry(testOpID)
+			v.ID = ""
+			_, err := encodeBackgroundCompletionEntry(v)
 			return err
 		}},
-		{"signal wrong content", func() error {
-			v := validSignalEntry(testOpID)
-			v.Content = "A different model-visible message."
-			_, err := encodeSignalEntry(v)
+		{"background completion label newline", func() error {
+			v := validBackgroundCompletionEntry(testOpID)
+			v.Label = "first\nsecond"
+			_, err := encodeBackgroundCompletionEntry(v)
 			return err
 		}},
 		{"settlement running status", func() error {
@@ -1987,118 +1992,103 @@ func TestSessionIdentityParentLineage(t *testing.T) {
 	}
 }
 
-// TestBackgroundCompletionSignalRules proves the background_completion
-// subtype's correlation rule: related_member is required with a valid kind and
-// a kind-shaped id, related_operation and an owning Operation identity are
-// forbidden, content is producer-bounded non-empty, the fixed kinds reject a
-// related_member, and every invalid shape is rejected on both the encode and
-// decode paths.
-func TestBackgroundCompletionSignalRules(t *testing.T) {
-	childID := otherSession()
-	jobID := "0a1b2c3d"
+// TestBackgroundCompletionEntryRules proves the background completion entry's
+// closed shape: durable identities, an optional owning Operation identity for
+// the copied fork-prefix shape, a non-empty member identity, a label with no
+// newline and at most 120 runes, and empty content allowed. Every invalid
+// shape is rejected on both the encode and decode paths.
+func TestBackgroundCompletionEntryRules(t *testing.T) {
+	t.Run("round trips owned and operationless", func(t *testing.T) {
+		for _, operationID := range []string{testOpID, ""} {
+			v := validBackgroundCompletionEntry(operationID)
+			raw, err := encodeBackgroundCompletionEntry(v)
+			testassert.NoError(t, err)
+			env := Entry{SessionID: testSessionID, ID: testEntryID, OperationID: operationID, Kind: EntryBackgroundCompletion, Sequence: 1, CommittedAt: testTime}
+			env.Payload = raw
+			decoded, err := decodeBackgroundCompletionEntry(env)
+			testassert.NoError(t, err)
+			testassert.Require(t, decoded == v, "decoded completion = %+v, want %+v", decoded, v)
+		}
+	})
 
-	raw, err := encodeSignalEntry(validBackgroundCompletionEntry())
-	testassert.NoError(t, err)
-	env := Entry{SessionID: testSessionID, ID: testEntryID, Kind: EntrySignal, Sequence: 1, CommittedAt: testTime}
-	env.Payload = raw
-	decoded, err := decodeSignalEntry(env)
-	testassert.NoError(t, err)
-	testassert.Require(t, decoded.OperationID == "" && decoded.RelatedOperation == nil && (decoded.RelatedMember != nil && decoded.RelatedMember.Kind == "session" && decoded.RelatedMember.ID == childID), "completion signal is not operationless: %+v; decoded related member = %+v, want child %q", decoded, decoded.RelatedMember, childID)
-	{
-		_, present := wireObject(t, raw)["related_operation"]
-		testassert.Require(t, !present, "completion signal carries related_operation: %s", raw)
-	}
-
-	jobRaw, err := encodeSignalEntry(func() signalEntry {
-		v := validBackgroundCompletionEntry()
-		v.RelatedMember = &relatedMember{Kind: "job", ID: jobID}
-		return v
-	}())
-	testassert.NoError(t, err)
-	env.Payload = jobRaw
-	{
-		_, err := decodeSignalEntry(env)
+	t.Run("content may be empty", func(t *testing.T) {
+		v := validBackgroundCompletionEntry(testOpID)
+		v.Content = ""
+		raw, err := encodeBackgroundCompletionEntry(v)
 		testassert.NoError(t, err)
-	}
+		env := Entry{SessionID: testSessionID, ID: testEntryID, OperationID: testOpID, Kind: EntryBackgroundCompletion, Sequence: 1, CommittedAt: testTime}
+		env.Payload = raw
+		_, err = decodeBackgroundCompletionEntry(env)
+		testassert.NoError(t, err)
+	})
 
-	// The fixed kinds reject a related_member member.
-	fixedRaw, err := encodeSignalEntry(validSignalEntry(testOpID))
-	testassert.NoError(t, err)
-	fixedEnv := Entry{SessionID: testSessionID, ID: testEntryID, OperationID: testOpID, Kind: EntrySignal, Sequence: 1, CommittedAt: testTime}
-	fixedEnv.Payload = setKey(fixedRaw, "related_member", json.RawMessage(`{"kind":"session","id":"`+childID+`"}`))
-	{
-		_, err := decodeSignalEntry(fixedEnv)
-		testassert.Require(t, err != nil, "fixed signal with related_member must be rejected")
-	}
-
-	// Encode-side rejections on the subtype value.
 	encodeRejections := []struct {
 		name  string
-		value signalEntry
+		value backgroundCompletionEntry
 	}{
-		{"missing related member", func() signalEntry { v := validBackgroundCompletionEntry(); v.RelatedMember = nil; return v }()},
-		{"wrong kind", func() signalEntry { v := validBackgroundCompletionEntry(); v.RelatedMember.Kind = "team"; return v }()},
-		{"empty id", func() signalEntry { v := validBackgroundCompletionEntry(); v.RelatedMember.ID = ""; return v }()},
-		{"non-hex child id", func() signalEntry { v := validBackgroundCompletionEntry(); v.RelatedMember.ID = "ghost"; return v }()},
-		{"job-length child id", func() signalEntry { v := validBackgroundCompletionEntry(); v.RelatedMember.ID = jobID; return v }()},
-		{"child-length job id", func() signalEntry {
-			v := validBackgroundCompletionEntry()
-			v.RelatedMember = &relatedMember{Kind: "job", ID: childID}
+		{"empty id", func() backgroundCompletionEntry {
+			v := validBackgroundCompletionEntry(testOpID)
+			v.ID = ""
 			return v
 		}()},
-		{"uppercase job id", func() signalEntry {
-			v := validBackgroundCompletionEntry()
-			v.RelatedMember = &relatedMember{Kind: "job", ID: "0A1B2C3D"}
+		{"label newline", func() backgroundCompletionEntry {
+			v := validBackgroundCompletionEntry(testOpID)
+			v.Label = "first\nsecond"
 			return v
 		}()},
-		{"related operation present", func() signalEntry {
-			v := validBackgroundCompletionEntry()
-			v.RelatedOperation = &operationRef{SessionID: testSessionID, OperationID: testOpID}
+		{"label 121 runes", func() backgroundCompletionEntry {
+			v := validBackgroundCompletionEntry(testOpID)
+			v.Label = strings.Repeat("é", 121)
 			return v
 		}()},
-		{"operation owned", func() signalEntry { v := validBackgroundCompletionEntry(); v.OperationID = testOpID; return v }()},
-		{"empty content", func() signalEntry { v := validBackgroundCompletionEntry(); v.Content = ""; return v }()},
 	}
 	for _, tc := range encodeRejections {
 		t.Run("encode/"+tc.name, func(t *testing.T) {
-			{
-				_, err := encodeSignalEntry(tc.value)
-				testassert.Require(t, errors.Is(err, ErrInvalid), "error = %v, want ErrInvalid", err)
-			}
+			_, err := encodeBackgroundCompletionEntry(tc.value)
+			testassert.Require(t, errors.Is(err, ErrInvalid), "error = %v, want ErrInvalid", err)
 		})
 	}
 
-	// Decode-side wire rejections.
-	relatedMemberWire := func(kind, id string) string {
-		return fmt.Sprintf(`{"kind":%q,"id":%q}`, kind, id)
-	}
+	v := validBackgroundCompletionEntry(testOpID)
+	raw, err := encodeBackgroundCompletionEntry(v)
+	testassert.NoError(t, err)
+	env := Entry{SessionID: testSessionID, ID: testEntryID, OperationID: testOpID, Kind: EntryBackgroundCompletion, Sequence: 1, CommittedAt: testTime}
 	decodeRejections := []struct {
 		name    string
 		payload json.RawMessage
 	}{
-		{"null related member", setKey(raw, "related_member", json.RawMessage(`null`))},
-		{"wrong container related member", setKey(raw, "related_member", json.RawMessage(`[]`))},
-		{"wrong kind", setKey(raw, "related_member", json.RawMessage(relatedMemberWire("team", childID)))},
-		{"old child kind", setKey(raw, "related_member", json.RawMessage(relatedMemberWire("child", childID)))},
-		{"missing id", setKey(raw, "related_member", json.RawMessage(`{"kind":"session"}`))},
-		{"empty id", setKey(raw, "related_member", json.RawMessage(relatedMemberWire("session", "")))},
-		{"non-hex child id", setKey(raw, "related_member", json.RawMessage(relatedMemberWire("session", "ghost")))},
-		{"job-length child id", setKey(raw, "related_member", json.RawMessage(relatedMemberWire("session", jobID)))},
-		{"child-length job id", setKey(raw, "related_member", json.RawMessage(relatedMemberWire("job", childID)))},
-		{"unknown member inside related member", setKey(raw, "related_member", json.RawMessage(`{"kind":"session","id":"`+childID+`","bogus":1}`))},
-		{"related operation present", setKey(raw, "related_operation", json.RawMessage(`{"session_id":"`+testSessionID+`","operation_id":"`+testOpID+`"}`))},
-		{"operation owned", setKey(raw, "operation_id", json.RawMessage(`"`+testOpID+`"`))},
-		{"empty content", setKey(raw, "content", json.RawMessage(`""`))},
+		{"missing id", setKey(raw, "id", json.RawMessage(`null`))},
+		{"empty id", setKey(raw, "id", json.RawMessage(`""`))},
+		{"label newline", setKey(raw, "label", json.RawMessage(`"first\nsecond"`))},
+		{"label 121 runes", setKey(raw, "label", json.RawMessage(`"`+strings.Repeat("é", 121)+`"`))},
+		{"unknown member", setKey(raw, "related_member", json.RawMessage(`{"kind":"session","id":"`+otherSession()+`"}`))},
+		{"wrong session identity", func() json.RawMessage {
+			return setKey(raw, "session_id", json.RawMessage(`"`+otherSession()+`"`))
+		}()},
+		{"wrong entry identity", func() json.RawMessage {
+			return setKey(raw, "entry_id", json.RawMessage(`"`+hexID(9)+`"`))
+		}()},
+		{"wrong operation identity", func() json.RawMessage {
+			return setKey(raw, "operation_id", json.RawMessage(`"other-op"`))
+		}()},
 	}
 	for _, tc := range decodeRejections {
 		t.Run("decode/"+tc.name, func(t *testing.T) {
 			env.Payload = tc.payload
-			{
-				_, err := decodeSignalEntry(env)
-				testassert.Require(t, err != nil, "expected rejection")
-			}
+			_, err := decodeBackgroundCompletionEntry(env)
+			testassert.Require(t, err != nil, "expected rejection")
 		})
 	}
+
+	t.Run("label 120 runes is valid", func(t *testing.T) {
+		value := validBackgroundCompletionEntry(testOpID)
+		value.Label = strings.Repeat("é", 120)
+		payload, err := encodeBackgroundCompletionEntry(value)
+		testassert.NoError(t, err)
+		env.Payload = payload
+		_, err = decodeBackgroundCompletionEntry(env)
+		testassert.NoError(t, err)
+	})
 }
 
 // TestCompactionEntryPayloadRules proves the compaction entry payload's

@@ -661,6 +661,39 @@ func TestExecutableLiteralSessionStart(t *testing.T) {
 	states, err := r.harness.SessionExtensionStates(ctx, started.SessionID)
 	testassert.NoError(t, err)
 	testassert.Equal(t, string(states["literalstarter"]), `{"token":1}`)
+	// A labelled report start reaches the parent as its own completion item
+	// carrying the start's label. It runs while the tool call's token is live.
+	reportStart := json.RawMessage(`{"inputs":{},"input":[{"kind":"text","text":"report child"}],"label":"literal label","report":true,"output_limit":0}`)
+	reportHostcall, err := json.Marshal(worker.AuthorHostcallParams{Token: params.Context.Token, Service: extension.ContractSession, Method: "start", Arguments: worker.JSONBytes(reportStart)})
+	testassert.NoError(t, err)
+	peer.send(worker.Frame{Kind: worker.KindRequest, ID: "start-report", Method: worker.MethodHostcall, Params: reportHostcall})
+	reportReply := peer.next()
+	testassert.Require(t, reportReply.Error == nil, "report start reply: %+v", reportReply.Error)
+	reportResult, err := worker.DecodeServiceResult(reportReply.Result)
+	testassert.NoError(t, err)
+	var reported struct {
+		SessionID string `json:"session_id"`
+	}
+	testassert.NoError(t, json.Unmarshal(reportResult.Value, &reported))
+	testassert.Require(t, reported.SessionID != "", "report start returned no child identity")
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		found := false
+		for _, item := range projectSessionItems(t, r, session.Identity.SessionID) {
+			if kind, err := item.Discriminator(); err != nil || kind != "background_completion" {
+				continue
+			}
+			completion, err := item.AsBackgroundCompletionItem()
+			if err == nil && completion.Id == reported.SessionID && completion.Label == "literal label" && completion.Content == "done" {
+				found = true
+			}
+		}
+		if found {
+			break
+		}
+		testassert.Require(t, time.Now().Before(deadline), "the labelled report never reached the parent")
+		time.Sleep(10 * time.Millisecond)
+	}
 	peer.sendValue(frame.ID, json.RawMessage(`{"result":{"call_id":"call","status":"success","content":"ok"},"evidence":"observed"}`))
 	testassert.Equal(t, (<-outcome).Result.Status, model.ResultSuccess)
 }

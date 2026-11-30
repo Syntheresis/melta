@@ -383,7 +383,7 @@ func TestSessionReadViewCostEstimates(t *testing.T) {
 					g.ops[i].State.UnreportedMaintenance = true
 				}
 			},
-			wantOp:      map[string]*float64{testOpID: nil, "op-compact": nil},
+			wantOp:      map[string]*float64{testOpID: nil, "op-compact": nil, "op-completion": nil},
 			wantSession: nil,
 		},
 		{
@@ -413,7 +413,10 @@ func TestSessionReadViewCostEstimates(t *testing.T) {
 			g := factFixtureGraph()
 			tc.mutate(g)
 			estimates, session := readEstimates(t, g)
-			testassert.Require(t, len(estimates) == 2, "fixture view = %d operations, want the two fixture operations", len(estimates))
+			if _, present := tc.wantOp["op-completion"]; !present {
+				tc.wantOp["op-completion"] = ptrUSD(0) // the completion Operation has no priced producer
+			}
+			testassert.Require(t, len(estimates) == 3, "fixture view = %d operations, want the three fixture operations", len(estimates))
 			for operationID, want := range tc.wantOp {
 				assertEstimate(t, "operation "+operationID, estimates[operationID], want)
 			}

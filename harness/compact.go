@@ -825,7 +825,7 @@ func (h *Harness) validateCheckpointPlan(c *coordinator, input PlanInput, checkp
 		if !found {
 			return nil, fmt.Errorf("checkpoint boundary %q names no in-session entry", proposed)
 		}
-		projectable := boundary.Input != nil || boundary.Assistant != nil || boundary.ToolResult != nil || boundary.Signal != nil
+		projectable := boundary.Input != nil || boundary.Assistant != nil || boundary.ToolResult != nil || boundary.BackgroundCompletion != nil
 		covered = projectable && boundary.Envelope.Sequence > cutoff && boundary.Envelope.Sequence <= coveredEndSequence
 	}
 	if !covered {

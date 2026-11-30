@@ -1539,7 +1539,7 @@ func TestRuntimeBaselineServicesAreDirectlyConstructed(t *testing.T) {
 		// knows nothing of this raw member and its terminal report is owed
 		// directly before shutdown converges.
 		testassert.NoError(t, r.withHarness(context.Background(), func(ctx context.Context, h *harness.Harness) error {
-			return h.DeliverBackgroundCompletion(ctx, session.Identity.SessionID, completionID, "job finished")
+			return h.DeliverBackgroundCompletion(ctx, session.Identity.SessionID, completionID, harness.BackgroundCompletion{ID: "0a1b2c3d", Label: "job", Content: "job finished"})
 		}))
 		testassert.NoError(t, r.Close(context.Background()))
 		{

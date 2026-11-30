@@ -116,15 +116,10 @@ func TestConversationProjectionDeterministicItemKinds(t *testing.T) {
 		}),
 		convResultFact(resultID, assistantID, "call-1", "success", "", `{"rows":1e1000,"zero":0}`),
 		{
-			EntryID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa05", OperationID: "op-1", Sequence: 4, CommittedAt: convTime, Kind: harness.EntrySignal,
-			Signal: &harness.SignalEntry{SessionID: convSessionID, EntryID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa05", OperationID: "op-1", Signal: harness.SignalInterruption, Content: "Operation interrupted."},
-		},
-		{
-			EntryID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa06", Sequence: 5, CommittedAt: convTime, Kind: harness.EntrySignal,
-			Signal: &harness.SignalEntry{
-				SessionID: convSessionID, EntryID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa06", Signal: harness.SignalBackgroundCompletion,
-				RelatedMember: &harness.RelatedMember{Kind: "session", ID: "dddddddddddddddddddddddddddddd07"},
-				Content:       "the child finished",
+			EntryID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa06", Sequence: 5, CommittedAt: convTime, Kind: harness.EntryBackgroundCompletion,
+			BackgroundCompletion: &harness.BackgroundCompletionEntry{
+				SessionID: convSessionID, EntryID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa06",
+				ID: "dddddddddddddddddddddddddddddd07", Label: "child", Content: "the child finished",
 			},
 		},
 		{
@@ -164,7 +159,7 @@ func TestConversationProjectionDeterministicItemKinds(t *testing.T) {
 	items, err := projectConversation(convSessionID, facts)
 	testassert.NoError(t, err)
 	// the tool result stays absorbed
-	testassert.Equal(t, len(items), 7)
+	testassert.Equal(t, len(items), 6)
 
 	// The input item keeps its literal text and per-part extras.
 	input, err := items[0].AsInputItem()
@@ -193,24 +188,21 @@ func TestConversationProjectionDeterministicItemKinds(t *testing.T) {
 	call2 := assistant.ToolCalls[1]
 	testassert.Require(t, call2.Status == nil && call2.Content == nil && call2.Metadata == nil && call2.NormalizedArguments == nil && call2.Arguments == `{"pending":1}`, "pending call-2 = %+v, want only original arguments", call2)
 
-	// The signals carry their typed subtypes; the background completion names
-	// its related member and no operation. Every kind's item identity is the
-	// fixture entry bound to this fixture Session's namespace.
-	interruption, err := items[2].AsSignalItem()
-	testassert.Require(t, err == nil && interruption.Subtype == protocol.SignalItemSubtypeInterruption && interruption.Content == "Operation interrupted." && interruption.OperationId != nil, "interruption item = %+v err %v, want the typed interruption signal", interruption, err)
-	testassert.Require(t, interruption.ItemId == projectItemID(convSessionID, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa05"), "interruption item_id = %q, want the fixture entry's namespace identity", interruption.ItemId)
-	completion, err := items[3].AsSignalItem()
-	testassert.Require(t, err == nil && completion.Subtype == protocol.SignalItemSubtypeBackgroundCompletion && completion.Content == "the child finished" && completion.OperationId == nil && completion.RelatedMember != nil && completion.RelatedMember.Kind == protocol.BackgroundMemberKindSession && completion.RelatedMember.Id == "dddddddddddddddddddddddddddddd07", "background completion item = %+v err %v, want the operationless typed signal with its member", completion, err)
+	// The completion carries its member identity, label and content, with no
+	// Operation. Every kind's item identity is the fixture entry bound to this
+	// fixture Session's namespace.
+	completion, err := items[2].AsBackgroundCompletionItem()
+	testassert.Require(t, err == nil && completion.Id == "dddddddddddddddddddddddddddddd07" && completion.Label == "child" && completion.Content == "the child finished" && completion.OperationId == nil, "background completion item = %+v err %v, want the operationless completion", completion, err)
 	testassert.Require(t, completion.ItemId == projectItemID(convSessionID, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa06"), "completion item_id = %q, want the fixture entry's namespace identity", completion.ItemId)
 
 	// The compaction and terminal outcomes, each at its own entry's identity.
-	compaction, err := items[4].AsCheckpointItem()
+	compaction, err := items[3].AsCheckpointItem()
 	testassert.Require(t, err == nil && len(compaction.Messages) == 1 && compaction.Messages[0].Role == protocol.MessageRoleAssistant && compaction.Messages[0].Content != nil && compaction.Messages[0].Refusal != nil && *compaction.Messages[0].Refusal == "declined" && compaction.Strategy == "melta.summary/v1" && compaction.Model != nil && *compaction.Model == "prov/m2" && compaction.OperationId != nil && *compaction.OperationId == "op-2", "compaction item = %+v err %v, want the op-2 compaction carrying its refusal", compaction, err)
 	testassert.Require(t, compaction.ItemId == projectItemID(convSessionID, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa08"), "compaction item_id = %q, want the fixture entry's namespace identity", compaction.ItemId)
-	failureEnd, err := items[5].AsOperationEndItem()
+	failureEnd, err := items[4].AsOperationEndItem()
 	testassert.Require(t, err == nil && failureEnd.Status == protocol.OperationEndItemStatusFailure && failureEnd.Detail == "boom", "failure end item = %+v err %v, want the failure detail", failureEnd, err)
 	testassert.Require(t, failureEnd.ItemId == projectItemID(convSessionID, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa09"), "failure end item_id = %q, want the fixture entry's namespace identity", failureEnd.ItemId)
-	successEnd, err := items[6].AsOperationEndItem()
+	successEnd, err := items[5].AsOperationEndItem()
 	testassert.Require(t, err == nil && successEnd.Status == protocol.OperationEndItemStatusSuccess && successEnd.Detail == "", "success end item = %+v err %v, want the required present empty detail", successEnd, err)
 	testassert.Require(t, successEnd.ItemId == projectItemID(convSessionID, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa10"), "success end item_id = %q, want the fixture entry's namespace identity", successEnd.ItemId)
 
@@ -691,8 +683,8 @@ func TestConversationProjectionSyntheticInterruptedResult(t *testing.T) {
 		awaitOperation(t, bg.r, session, "op-1", harness.OperationInterruption)
 
 		items := projectSessionItems(t, bg.r, session)
-		// input, the two-call assistant, the typed interruption signal, the end.
-		if len(items) != 4 {
+		// input, the two-call assistant, the end.
+		if len(items) != 3 {
 			t.Fatalf("items = %d (%s), want the complete interrupted conversation", len(items), itemKinds(t, items))
 		}
 		assistant, err := items[1].AsAssistantItem()
@@ -701,9 +693,7 @@ func TestConversationProjectionSyntheticInterruptedResult(t *testing.T) {
 		testassert.Require(t, started.Id == "call-1" && started.Status != nil && *started.Status == protocol.ToolCallStatusSuccess && started.Content != nil && *started.Content == "first ran" && started.Metadata == nil, "started call = %+v, want the real returned outcome", started)
 		unstarted := assistant.ToolCalls[1]
 		testassert.Require(t, unstarted.Id == "call-2" && unstarted.Status != nil && *unstarted.Status == protocol.ToolCallStatusInterrupted && unstarted.Content != nil && *unstarted.Content == "Tool call interrupted." && unstarted.Metadata == nil, "unstarted call = %+v, want the synthetic interrupted result and no metadata", unstarted)
-		signal, err := items[2].AsSignalItem()
-		testassert.Require(t, err == nil && signal.Subtype == protocol.SignalItemSubtypeInterruption, "signal = %+v err %v, want the typed interruption", signal, err)
-		end, err := items[3].AsOperationEndItem()
+		end, err := items[2].AsOperationEndItem()
 		testassert.Require(t, err == nil && end.Status == protocol.OperationEndItemStatusInterruption && end.Detail != "", "end = %+v err %v, want the interruption detail", end, err)
 	})
 }
@@ -728,7 +718,7 @@ func TestConversationProjectionMalformedStreamEventFailsWithoutAssistant(t *test
 
 // TestConversationProjectionInterruptedPartialAssistant proves a stream
 // interruption after partial output keeps the interrupted assistant visible
-// beside its typed signal and terminal end.
+// with its terminal end.
 func TestConversationProjectionInterruptedPartialAssistant(t *testing.T) {
 	eachPrepStore(t, func(t *testing.T, store harness.Storage) {
 		stopper := newLifecycleStopper()
@@ -786,29 +776,17 @@ func TestConversationProjectionInterruptedPartialAssistant(t *testing.T) {
 		awaitOperation(t, bg.r, session, "op-1", harness.OperationInterruption)
 
 		items := projectSessionItems(t, bg.r, session)
-		var sawAssistant, sawSignal, sawEnd bool
-		for _, item := range items {
-			switch itemKind(t, item) {
-			case "assistant":
-				assistant, err := item.AsAssistantItem()
-				testassert.NoError(t, err)
-				testassert.Equal(t, assistant.Status, protocol.AssistantItemStatusInterrupted)
-				textPart, err := assistant.Content[0].AsTextPart()
-				testassert.Require(t, err == nil && textPart.Text == "partial answer", "partial content = %+v, want the retained fragment", assistant.Content)
-				sawAssistant = true
-			case "signal":
-				signal, err := item.AsSignalItem()
-				testassert.NoError(t, err)
-				testassert.Require(t, signal.Subtype == protocol.SignalItemSubtypeInterruption && signal.Content == "Operation interrupted.", "signal item = %+v, want the typed interruption", signal)
-				sawSignal = true
-			case "operation_end":
-				end, err := item.AsOperationEndItem()
-				testassert.NoError(t, err)
-				testassert.Require(t, end.Status == protocol.OperationEndItemStatusInterruption && end.Detail != "", "end item = %+v, want the interruption detail", end)
-				sawEnd = true
-			}
+		if len(items) != 3 || itemKind(t, items[0]) != "input" || itemKind(t, items[1]) != "assistant" || itemKind(t, items[2]) != "operation_end" {
+			t.Fatalf("interrupted conversation = %s, want input, assistant, end", itemKinds(t, items))
 		}
-		testassert.Require(t, sawAssistant && sawSignal && sawEnd, "interrupted conversation = %d items (assistant %v signal %v end %v), want all three", len(items), sawAssistant, sawSignal, sawEnd)
+		assistant, err := items[1].AsAssistantItem()
+		testassert.NoError(t, err)
+		testassert.Equal(t, assistant.Status, protocol.AssistantItemStatusInterrupted)
+		textPart, err := assistant.Content[0].AsTextPart()
+		testassert.Require(t, err == nil && textPart.Text == "partial answer", "partial content = %+v, want the retained fragment", assistant.Content)
+		end, err := items[2].AsOperationEndItem()
+		testassert.NoError(t, err)
+		testassert.Require(t, end.Status == protocol.OperationEndItemStatusInterruption && end.Detail != "", "end item = %+v, want the interruption detail", end)
 		testassert.NoError(t, bg.r.Close(context.Background()))
 	})
 }
@@ -907,8 +885,8 @@ func TestConversationProjectionForkPrefixIsIndependent(t *testing.T) {
 
 // TestConversationProjectionChildAndBackgroundCompletion proves, over real
 // facts, the child's conversation parity and both completion surfaces: the
-// parent's runtime-origin completion input, and the durable
-// background_completion signal naming its member.
+// job completion item on the child and the child's completion item on the
+// parent.
 func TestConversationProjectionChildAndBackgroundCompletion(t *testing.T) {
 	eachPrepStore(t, func(t *testing.T, store harness.Storage) {
 		stopper := newLifecycleStopper()
@@ -934,22 +912,22 @@ func TestConversationProjectionChildAndBackgroundCompletion(t *testing.T) {
 		testassert.NoError(t, bg.r.StopSession(context.Background(), testCaller(bg.r), child))
 
 		// After handoff, a direct group-only stop leaves the Session able to
-		// receive the job completion through ordinary runtime input.
+		// receive the job completion as its own background completion item.
 		childItems := projectSessionItems(t, bg.r, child)
-		testassert.Require(t, hasRuntimeOriginInput(t, childItems, "job report"), "child items = %s, want the job report as runtime input", itemKinds(t, childItems))
+		testassert.Require(t, hasBackgroundCompletion(t, childItems, "job report"), "child items = %s, want the job report as a completion item", itemKinds(t, childItems))
 
-		// The parent's conversation gains the child's completion as a
-		// runtime-origin input under the completion identity; the delivery
-		// converges after the child's run retirement.
+		// The parent's conversation gains the child's completion item under
+		// the completion identity; the delivery converges after the child's
+		// run retirement.
 		var rootItems []protocol.ConversationItem
 		deadline := time.Now().Add(10 * time.Second)
 		for {
 			rootItems = projectSessionItems(t, bg.r, root)
-			if hasRuntimeOriginInput(t, rootItems, "child finished") {
+			if hasBackgroundCompletion(t, rootItems, "child finished") {
 				break
 			}
 			if time.Now().After(deadline) {
-				t.Fatalf("root items = %s, want the runtime-origin completion input", itemKinds(t, rootItems))
+				t.Fatalf("root items = %s, want the background completion item", itemKinds(t, rootItems))
 			}
 			time.Sleep(5 * time.Millisecond)
 		}
@@ -957,21 +935,17 @@ func TestConversationProjectionChildAndBackgroundCompletion(t *testing.T) {
 	})
 }
 
-// hasRuntimeOriginInput reports whether one projected item list contains a
-// runtime-origin input with the given text.
-func hasRuntimeOriginInput(t *testing.T, items []protocol.ConversationItem, want string) bool {
+// hasBackgroundCompletion reports whether one projected item list contains a
+// background completion item whose content holds the given text.
+func hasBackgroundCompletion(t *testing.T, items []protocol.ConversationItem, want string) bool {
 	t.Helper()
 	for _, item := range items {
-		if itemKind(t, item) != "input" {
+		if itemKind(t, item) != "background_completion" {
 			continue
 		}
-		input, err := item.AsInputItem()
+		completion, err := item.AsBackgroundCompletionItem()
 		testassert.NoError(t, err)
-		if input.Origin != protocol.InputOriginRuntime || len(input.Content) == 0 {
-			continue
-		}
-		textPart, err := input.Content[0].AsTextPart()
-		if err == nil && strings.Contains(textPart.Text, want) {
+		if strings.Contains(completion.Content, want) {
 			return true
 		}
 	}
@@ -1116,8 +1090,8 @@ func TestConversationProjectionTerminalFailureWithoutAssistant(t *testing.T) {
 		// The no-output interruption on a fresh Session: the model effect
 		// arrives and cooperatively parks without yielding any content, the
 		// existing Harness Interrupt settles the terminal interruption, and
-		// no assistant is fabricated — the input, the typed interruption
-		// signal, and the end are the whole conversation.
+		// no assistant is fabricated — the input and the end are the whole
+		// conversation.
 		interrupted := bg.session("no-output-interruption")
 		submitThroughRuntime(t, bg.r, interrupted, "op-int", "hold")
 		drainCommandModelArrivals(bg.e)
@@ -1130,26 +1104,24 @@ func TestConversationProjectionTerminalFailureWithoutAssistant(t *testing.T) {
 		awaitOperation(t, bg.r, interrupted, "op-int", harness.OperationInterruption)
 
 		items = projectSessionItems(t, bg.r, interrupted)
-		if len(items) != 3 ||
-			itemKind(t, items[0]) != "input" || itemKind(t, items[1]) != "signal" || itemKind(t, items[2]) != "operation_end" {
-			t.Fatalf("interruption items = %d (%s), want input, signal, end with no assistant", len(items), itemKinds(t, items))
+		if len(items) != 2 ||
+			itemKind(t, items[0]) != "input" || itemKind(t, items[1]) != "operation_end" {
+			t.Fatalf("interruption items = %d (%s), want input, end with no assistant", len(items), itemKinds(t, items))
 		}
 		// Every identity is the stable namespace derivation of its own
 		// committed fact entry.
-		wantEntries := make(map[harness.EntryKind]string, 3)
+		wantEntries := make(map[harness.EntryKind]string, 2)
 		interruptedSnap := sessionViewThroughRuntime(t, bg.r, interrupted)
 		for _, fact := range historyFactsOf(interruptedSnap.History) {
 			switch fact.Kind {
-			case harness.EntryInput, harness.EntrySignal, harness.EntryOperationSettlement:
+			case harness.EntryInput, harness.EntryOperationSettlement:
 				wantEntries[fact.Kind] = fact.EntryID
 			}
 		}
-		testassert.Require(t, len(wantEntries) == 3, "committed facts = %v, want exactly input, signal, settlement", wantEntries)
+		testassert.Require(t, len(wantEntries) == 2, "committed facts = %v, want exactly input and settlement", wantEntries)
 		interruptionInput, err := items[0].AsInputItem()
 		testassert.Require(t, err == nil && interruptionInput.Origin == protocol.InputOriginUser && interruptionInput.OperationId != nil && *interruptionInput.OperationId == "op-int" && interruptionInput.ItemId == projectItemID(interrupted, wantEntries[harness.EntryInput]), "interruption input = %+v err %v, want the op-int input at its fact identity", interruptionInput, err)
-		interruptionSignal, err := items[1].AsSignalItem()
-		testassert.Require(t, err == nil && interruptionSignal.Subtype == protocol.SignalItemSubtypeInterruption && interruptionSignal.Content == "Operation interrupted." && interruptionSignal.ItemId == projectItemID(interrupted, wantEntries[harness.EntrySignal]), "interruption signal = %+v err %v, want the typed signal at its fact identity", interruptionSignal, err)
-		interruptedEnd, err := items[2].AsOperationEndItem()
+		interruptedEnd, err := items[1].AsOperationEndItem()
 		testassert.Require(t, err == nil && interruptedEnd.Status == protocol.OperationEndItemStatusInterruption && interruptedEnd.Detail != "" && interruptedEnd.ItemId == projectItemID(interrupted, wantEntries[harness.EntryOperationSettlement]), "interruption end = %+v err %v, want the interruption detail at its fact identity", interruptedEnd, err)
 		// The identities are stable across an immediate second read.
 		if again := itemIDs(t, projectSessionItems(t, bg.r, interrupted)); !reflect.DeepEqual(again, itemIDs(t, items)) {

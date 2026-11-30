@@ -44,9 +44,10 @@ const (
 	// and maintenance facts, narrows assistant entries to completed or
 	// interrupted, and removes the model-failure continuation signal; 26
 	// removes hook records from the closed entry kinds and the hook member
-	// from the operation register.
+	// from the operation register; 27 replaces the signal entry kind with the
+	// owned background_completion entry.
 	// The SQL tables are unchanged.
-	sqliteSchemaVersion = 26
+	sqliteSchemaVersion = 27
 
 	// sqlitePoolDSN configures every physical connection of the long-lived
 	// pool: write-ahead logging, full synchronous durability, immediate
@@ -68,7 +69,7 @@ const sqliteEntriesDDL = `CREATE TABLE entries (
     entry_id        TEXT    NOT NULL UNIQUE CHECK (entry_id <> ''),
     operation_id    TEXT    NOT NULL,
     kind            TEXT    NOT NULL CHECK (kind IN (
-        'input', 'assistant', 'tool_result', 'signal',
+        'input', 'assistant', 'tool_result', 'background_completion',
         'context_checkpoint', 'operation_settlement'
     )),
     committed_at_ns INTEGER NOT NULL CHECK (committed_at_ns > 0),

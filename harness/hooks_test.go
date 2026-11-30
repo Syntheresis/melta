@@ -194,7 +194,7 @@ func TestToolArgumentHookInterruptionRules(t *testing.T) {
 		testassert.Equal(t, got, (model.ToolResult{CallID: "call-1", Status: model.ResultInterrupted, Content: interruptedToolResultContent}))
 		graph, verr := validateFixture(t, store, sessionID)
 		testassert.NoError(t, verr)
-		testassert.Equal(t, len(graph.Entries), 5)
+		testassert.Equal(t, len(graph.Entries), 4)
 	})
 
 	t.Run("cancellation stops the chain before the next hook", func(t *testing.T) {
@@ -217,7 +217,7 @@ func TestToolArgumentHookInterruptionRules(t *testing.T) {
 		testassert.Equal(t, secondRan, 0)
 		graph, verr := validateFixture(t, store, sessionID)
 		testassert.NoError(t, verr)
-		testassert.Equal(t, len(graph.Entries), 5)
+		testassert.Equal(t, len(graph.Entries), 4)
 	})
 
 	t.Run("cancellation-shaped error without a done context is a hook error", func(t *testing.T) {
@@ -244,7 +244,7 @@ func TestToolArgumentHookInterruptionRules(t *testing.T) {
 		testassert.Equal(t, got, (model.ToolResult{CallID: "call-1", Status: model.ResultInterrupted, Content: interruptedToolResultContent}))
 		graph, verr := validateFixture(t, store, sessionID)
 		testassert.NoError(t, verr)
-		testassert.Equal(t, len(graph.Entries), 5)
+		testassert.Equal(t, len(graph.Entries), 4)
 	})
 }
 

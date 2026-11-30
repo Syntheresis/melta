@@ -32,6 +32,7 @@ func launchRequest() LaunchChildRequest {
 		Content:         admissionContent("child task"),
 		OperationID:     "child-op-1",
 		ExtensionID:     "test.extension",
+		Label:           "child task",
 		OutputLimit:     1024,
 		Report:          true,
 	}
@@ -314,14 +315,10 @@ func TestMemberStopRejectsSessionHandoff(t *testing.T) {
 			empty := !liveBackground(c)
 			c.mu.Unlock()
 			testassert.Require(t, empty, "rejected handoff left a member")
-			signals := storedSignals(t, store, testSessionID)
-			if report { // the pre-open interruption reports through the same settled-content path as a normal retirement
-				want := "Session " + result.ChildSessionID + ": interruption"
-				testassert.Require(t, len(signals) == 1 && signals[0].Content == want, "completion = %+v, want %q", signals, want)
-			} else {
-				testassert.Require(t, len(signals) == 0, "the report-free interruption delivered %+v", signals)
-				testassert.Require(t, storedEntryCount(store, testSessionID) == 0, "the report-free interruption committed %d parent entries", storedEntryCount(store, testSessionID))
-			}
+			// The Session is stopping as a member, so the completion is
+			// refused exactly as a message is and nothing is recorded.
+			testassert.Require(t, len(storedCompletions(t, store, testSessionID)) == 0, "the member-stop handoff recorded a completion")
+			testassert.Require(t, storedEntryCount(store, testSessionID) == 0, "the member-stop handoff committed %d parent entries", storedEntryCount(store, testSessionID))
 		})
 	}
 }
@@ -417,8 +414,9 @@ func TestStartJobDrivesSpawnThroughAdmission(t *testing.T) {
 }
 
 // TestLaunchChildSessionRejectsInvalidRequests proves the input validation:
-// the cap and output-limit ranges, the parent identity, and the submitted
-// inputs reject before any preparation or member exists.
+// the cap and output-limit ranges, the required report label, the parent
+// identity, and the submitted inputs reject before any preparation or member
+// exists.
 func TestLaunchChildSessionRejectsInvalidRequests(t *testing.T) {
 	stub := newPrepareStub(validPrepared())
 	h := newTestHarness(t, freshSessionStore(t), stub.prepare)
@@ -428,6 +426,7 @@ func TestLaunchChildSessionRejectsInvalidRequests(t *testing.T) {
 	}{
 		{"negative output limit", func(r *LaunchChildRequest) { r.OutputLimit = -1 }},
 		{"output limit above 1048576", func(r *LaunchChildRequest) { r.OutputLimit = 1048577 }},
+		{"report without a label", func(r *LaunchChildRequest) { r.Label = "" }},
 		{"non-hex parent", func(r *LaunchChildRequest) { r.ParentSessionID = "parent" }},
 		{"empty operation id", func(r *LaunchChildRequest) { r.OperationID = "" }},
 		{"missing extension attribution", func(r *LaunchChildRequest) { r.ExtensionID = "" }},
@@ -737,15 +736,14 @@ func TestLaunchChildSessionSettlesRejectedHandoff(t *testing.T) {
 	childRec, err := h.ReadSessionHeader(context.Background(), childID)
 	testassert.NoError(t, err)
 	testassert.Equal(t, childRec.CurrentOperationID, "")
-	// input, interruption signal, settlement
+	// input, settlement
 	{
 		n := storedEntryCount(store, childID)
-		testassert.Equal(t, n, 3)
+		testassert.Equal(t, n, 2)
 	}
-	testassert.Equal(t, runtimeInputTextRaw(t, store, testSessionID), "Session "+childID+": interruption")
 	{
-		signals := storedSignals(t, store, testSessionID)
-		testassert.Require(t, len(signals) == 0, "the rejected launch delivered %+v, want no completion", signals)
+		completions := storedCompletions(t, store, testSessionID)
+		testassert.Require(t, len(completions) == 1 && completions[0].ID == childID && completions[0].Label == request.Label && completions[0].Content == executionInterruptedDetail, "completions = %+v, want the rejected child's interruption report", completions)
 	}
 	c.mu.Lock()
 	empty := c.group == nil || len(c.group.members) == 0
@@ -760,7 +758,7 @@ func TestRejectedHandoffCompletionStorageFailureKeepsReceipt(t *testing.T) {
 	defer cancel()
 	owner := leaseCoordinator(t, h, testSessionID)
 	store.entryHook = func(d EntryDraft) error {
-		if d.SessionID == testSessionID && d.Kind == EntryInput {
+		if d.SessionID == testSessionID && d.Kind == EntryBackgroundCompletion {
 			return fmt.Errorf("%w: completion unavailable", ErrStorage)
 		}
 		return nil
@@ -771,7 +769,7 @@ func TestRejectedHandoffCompletionStorageFailureKeepsReceipt(t *testing.T) {
 	testassert.Require(t, errors.Is(err, ErrStorage) && result.ChildSessionID != "", "result = %+v, error = %v", result, err)
 	testassert.Equal(t, settledOperation(t, store, result.ChildSessionID, "child-op-1").State.Status, OperationInterruption)
 	testassert.Equal(t, storedEntryCount(store, testSessionID), 0)
-	testassert.Equal(t, len(storedSignals(t, store, testSessionID)), 0)
+	testassert.Equal(t, len(storedCompletions(t, store, testSessionID)), 0)
 	owner.mu.Lock()
 	empty := !liveBackground(owner)
 	owner.mu.Unlock()

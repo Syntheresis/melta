@@ -206,18 +206,18 @@ func (s *lifecycleStopper) StopJob(sessionID, jobID string) {
 		return
 	}
 	for _, d := range deliveries {
-		_ = h.DeliverBackgroundCompletion(context.Background(), d.sessionID, d.completionID, d.content)
+		_ = h.DeliverBackgroundCompletion(context.Background(), d.sessionID, d.completionID, harness.BackgroundCompletion{ID: jobID, Label: "job", Content: d.content})
 	}
 }
 
-// lifecycleCompletion is one decoded background_completion signal entry.
+// lifecycleCompletion is one decoded background completion entry.
 type lifecycleCompletion struct {
-	memberKind string
-	memberID   string
-	content    string
+	id      string
+	label   string
+	content string
 }
 
-// completionsOf decodes one Session's background_completion signals,
+// completionsOf decodes one Session's background completion entries,
 // ignoring read errors: the reader may observe a frozen transaction boundary.
 func completionsOf(store harness.Storage, sessionID string) []lifecycleCompletion {
 	entries, err := store.ReadEntries(context.Background(), sessionID, 0)
@@ -230,26 +230,18 @@ func completionsOf(store harness.Storage, sessionID string) []lifecycleCompletio
 func decodeLifecycleCompletions(entries []harness.Entry) []lifecycleCompletion {
 	var completions []lifecycleCompletion
 	for _, entry := range entries {
-		if entry.Kind != harness.EntrySignal {
+		if entry.Kind != harness.EntryBackgroundCompletion {
 			continue
 		}
 		var wire struct {
-			Signal        string `json:"signal"`
-			Content       string `json:"content"`
-			RelatedMember *struct {
-				Kind string `json:"kind"`
-				ID   string `json:"id"`
-			} `json:"related_member"`
+			ID      string `json:"id"`
+			Label   string `json:"label"`
+			Content string `json:"content"`
 		}
-		if err := json.Unmarshal(entry.Payload, &wire); err != nil || wire.Signal != "background_completion" {
+		if err := json.Unmarshal(entry.Payload, &wire); err != nil {
 			continue
 		}
-		completion := lifecycleCompletion{content: wire.Content}
-		if wire.RelatedMember != nil {
-			completion.memberKind = wire.RelatedMember.Kind
-			completion.memberID = wire.RelatedMember.ID
-		}
-		completions = append(completions, completion)
+		completions = append(completions, lifecycleCompletion{id: wire.ID, label: wire.Label, content: wire.Content})
 	}
 	return completions
 }
@@ -447,6 +439,7 @@ func (b *bgRuntime) launchChild(parent, prompt, operationID string, maxConcurren
 			Content:         []model.ContentPart{{Kind: model.PartText, Text: prompt}},
 			OperationID:     operationID,
 			ExtensionID:     "test.extension",
+			Label:           prompt,
 			OutputLimit:     4096,
 			Report:          true,
 		})

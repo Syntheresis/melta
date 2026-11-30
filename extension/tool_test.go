@@ -162,6 +162,7 @@ func TestSessionStartCodec(t *testing.T) {
 		},
 		InitialState: harness.SessionStateValue(`{"n":9007199254740993}`),
 		Input:        []model.ContentPart{{Kind: model.PartText, Text: "hello", Extra: model.Extra{"x": json.RawMessage(`{"a":1}`)}}},
+		Label:        "label",
 		Report:       true, OutputLimit: 10,
 	}
 	raw, err := EncodeSessionStart(start)

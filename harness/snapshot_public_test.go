@@ -126,8 +126,10 @@ func TestPublicReadSessionHistoryOwnedCapture(t *testing.T) {
 			if fact.ToolResult != nil {
 				fact.ToolResult.Metadata = json.RawMessage(`"mutated"`)
 			}
-			if fact.Signal != nil && fact.Signal.RelatedMember != nil {
-				fact.Signal.RelatedMember.ID = "mutated"
+			if fact.BackgroundCompletion != nil {
+				fact.BackgroundCompletion.ID = "mutated"
+				fact.BackgroundCompletion.Label = "mutated"
+				fact.BackgroundCompletion.Content = "mutated"
 			}
 			if fact.Checkpoint != nil && len(fact.Checkpoint.Facts) > 0 && fact.Checkpoint.Facts[0].Usage != nil {
 				fact.Checkpoint.Facts[0].Usage.InputTokens = 999
@@ -995,13 +997,13 @@ func TestPublicSnapshotJobMemberRevisions(t *testing.T) {
 		testassert.Require(t, err == nil && len(withMember.Background) == 1 && withMember.Background[0].ID == "000000bb", "background after the start = %+v err %v", withMember.Background, err)
 		beforeDelivery := withMember.History.Revision.LocalRevision
 		{
-			err := h.DeliverBackgroundCompletion(ctx, session, secondCompletion, "bg answer")
+			err := h.DeliverBackgroundCompletion(ctx, session, secondCompletion, harness.BackgroundCompletion{ID: "000000bb", Label: "job", Content: "bg answer"})
 			testassert.NoError(t, err)
 		}
 		delivered, err := h.ReadSessionView(ctx, session)
 		testassert.NoError(t, err)
-		// the enqueue and the finish
-		testassert.Require(t, len(delivered.Background) == 0 && (len(delivered.Steering) == 1 && delivered.Steering[0].OperationID == secondCompletion && delivered.Steering[0].Origin == harness.InputOriginRuntime && delivered.Steering[0].Content[0].Text == "bg answer") && delivered.History.Revision.LocalRevision == beforeDelivery+2, "background after the delivery = %+v; steering after the delivery = %+v; got %v, want %v", delivered.Background, delivered.Steering, delivered.History.Revision.LocalRevision, beforeDelivery+2)
+		// the reservation pair, the enqueue and the finish
+		testassert.Require(t, len(delivered.Background) == 0 && (len(delivered.Steering) == 1 && delivered.Steering[0].OperationID == secondCompletion && delivered.Steering[0].Origin == harness.InputOriginRuntime && delivered.Steering[0].Content[0].Text == "<background-completion id=\"000000bb\" label=\"job\">\nbg answer\n</background-completion>") && delivered.History.Revision.LocalRevision == beforeDelivery+4, "background after the delivery = %+v; steering after the delivery = %+v; got %v, want %v", delivered.Background, delivered.Steering, delivered.History.Revision.LocalRevision, beforeDelivery+4)
 
 		// Converge: the cancellation settles the parked Operation and
 		// discards the buffered completion.
@@ -1047,6 +1049,7 @@ func TestPublicSnapshotChildStopRevisions(t *testing.T) {
 			Content:         []model.ContentPart{{Kind: model.PartText, Text: "child work"}},
 			OperationID:     "child-op-1",
 			ExtensionID:     "test.extension",
+			Label:           "child",
 			OutputLimit:     1024,
 			Report:          true,
 		})
@@ -1077,7 +1080,7 @@ func TestPublicSnapshotChildStopRevisions(t *testing.T) {
 		// The stop and reopen publications surround the canceled run's retirement.
 		testassert.Require(t, len(closed.Steering) == 0 && !closed.History.ExecutionBusy && closed.History.Revision.LocalRevision == buffered.History.Revision.LocalRevision+5, "stopped child = steering %d busy %v; got %v, want %v", len(closed.Steering), closed.History.ExecutionBusy, closed.History.Revision.LocalRevision, buffered.History.Revision.LocalRevision+5)
 		closedFacts := closed.History.HistoryFacts(historyIDsOf(closed.History.HistoryHeaders()))
-		testassert.Require(t, len(closedFacts) == 3 && closedFacts[0].Kind == harness.EntryInput && closedFacts[1].Kind == harness.EntrySignal && closedFacts[2].Kind == harness.EntryOperationSettlement && closedFacts[2].Settlement.Status == harness.OperationInterruption, "closed child facts = %+v", closedFacts)
+		testassert.Require(t, len(closedFacts) == 2 && closedFacts[0].Kind == harness.EntryInput && closedFacts[1].Kind == harness.EntryOperationSettlement && closedFacts[1].Settlement.Status == harness.OperationInterruption, "closed child facts = %+v", closedFacts)
 		// the repeat stop is a no-op
 		{
 			err := h.Stop(ctx, res.ChildSessionID)
@@ -1090,8 +1093,9 @@ func TestPublicSnapshotChildStopRevisions(t *testing.T) {
 		// the parent's member.
 		parent, err = h.ReadSessionView(ctx, root)
 		testassert.NoError(t, err)
-		// admit, stop, enqueue, finish, reopen
-		testassert.Require(t, len(parent.Background) == 0 && (len(parent.Steering) == 1 && parent.Steering[0].Origin == harness.InputOriginRuntime && parent.Steering[0].Content[0].Text == "Session "+res.ChildSessionID+": interruption") && parent.History.Revision.LocalRevision == parentBefore.History.Revision.LocalRevision+5, "parent background after the finish = %+v; parent steering after the delivery = %+v; got %v, want %v", parent.Background, parent.Steering, parent.History.Revision.LocalRevision, parentBefore.History.Revision.LocalRevision+5)
+		// admit, stop, reservation pair, enqueue, finish, reopen
+		wantBlock := "<background-completion id=\"" + res.ChildSessionID + "\" label=\"child\">\n" + "agent interrupted" + "\n</background-completion>"
+		testassert.Require(t, len(parent.Background) == 0 && (len(parent.Steering) == 1 && parent.Steering[0].Origin == harness.InputOriginRuntime && parent.Steering[0].Content[0].Text == wantBlock) && parent.History.Revision.LocalRevision == parentBefore.History.Revision.LocalRevision+7, "parent background after the finish = %+v; parent steering after the delivery = %+v; got %v, want %v", parent.Background, parent.Steering, parent.History.Revision.LocalRevision, parentBefore.History.Revision.LocalRevision+7)
 
 		f.cancel()
 		go close(parentGate)
@@ -1121,7 +1125,7 @@ func TestPublicSnapshotRootStopRevisions(t *testing.T) {
 			mu.Lock()
 			completionID := completions[jobID]
 			mu.Unlock()
-			_ = hh.DeliverBackgroundCompletion(context.Background(), sessionID, completionID, "job done")
+			_ = hh.DeliverBackgroundCompletion(context.Background(), sessionID, completionID, harness.BackgroundCompletion{ID: jobID, Label: "job", Content: "job done"})
 		}}
 		script := newScriptModel()
 		f := gatedBackgroundFixture(t, store, stopper, script, parentGate, laterGate, arrived)
@@ -1157,9 +1161,10 @@ func TestPublicSnapshotRootStopRevisions(t *testing.T) {
 		}
 		stopped, err := h.ReadSessionView(ctx, session)
 		testassert.NoError(t, err)
-		// the stopping publication, the completion enqueue, the member finish,
-		// and the reopen publication
-		testassert.Require(t, len(stopped.Background) == 0 && (len(stopped.Steering) == 1 && stopped.Steering[0].Origin == harness.InputOriginRuntime && stopped.Steering[0].Content[0].Text == "job done") && stopped.History.Revision.LocalRevision == started.History.Revision.LocalRevision+4, "background after the stop = %+v; steering after the stop = %+v; got %v, want %v", stopped.Background, stopped.Steering, stopped.History.Revision.LocalRevision, started.History.Revision.LocalRevision+4)
+		// the stopping publication, the reservation pair, the completion
+		// enqueue, the member finish, and the reopen publication
+		wantBlock := "<background-completion id=\"deadbeef\" label=\"job\">\njob done\n</background-completion>"
+		testassert.Require(t, len(stopped.Background) == 0 && (len(stopped.Steering) == 1 && stopped.Steering[0].Origin == harness.InputOriginRuntime && stopped.Steering[0].Content[0].Text == wantBlock) && stopped.History.Revision.LocalRevision == started.History.Revision.LocalRevision+6, "background after the stop = %+v; steering after the stop = %+v; got %v, want %v", stopped.Background, stopped.Steering, stopped.History.Revision.LocalRevision, started.History.Revision.LocalRevision+6)
 		// the repeat stop is a no-op
 		{
 			err := h.Stop(ctx, session)
@@ -1323,7 +1328,6 @@ func TestPublicSnapshotOwnershipMatrix(t *testing.T) {
 			publicTurn(),                                      // op-2 turn 2 after the steered input
 			publicTurn(),                                      // the queued drain admission's turn
 			summaryAttempt("Summary."),                        // the manual compaction's summarizer turn
-			publicTurn(),                                      // the interrupted Operation's turn
 		)
 		parkEntered := make(chan struct{})
 		parkRelease := make(chan struct{})
@@ -1451,22 +1455,10 @@ func TestPublicSnapshotOwnershipMatrix(t *testing.T) {
 		compactWhenIdle(t, h, session, "comp-1")
 		<-script.arrived // the summarizer turn
 		awaitTerminal(t, h, session, "comp-1")
-
-		// A parked completed turn interrupts into the typed interruption
-		// signal, whose related-operation reference the matrix mutates.
-		script.gate = make(chan struct{})
-		submitExtra("op-5", "fifth", harness.MessageModeRegular)
-		<-script.arrived
-		{
-			err := h.Interrupt(ctx, session)
-			testassert.NoError(t, err)
-		}
-		script.releaseGate()
-		awaitTerminal(t, h, session, "op-5")
 		awaitQuiet(t, h, session) // the retiring run's drain publications land before the archived baseline
 
-		// A live job member whose completion is delivered under harness loss
-		// commits the operationless background_completion signal.
+		// A live job member's completion delivered to the idle Session commits
+		// the owned background_completion entry.
 		completionID := ""
 		{
 			err := h.StartJob(ctx, session, "deadbeef", func(_ context.Context, id string) error {
@@ -1475,11 +1467,13 @@ func TestPublicSnapshotOwnershipMatrix(t *testing.T) {
 			})
 			testassert.NoError(t, err)
 		}
-		f.cancel()
 		{
-			err := h.DeliverBackgroundCompletion(ctx, session, completionID, "lost work")
+			err := h.DeliverBackgroundCompletion(ctx, session, completionID, harness.BackgroundCompletion{ID: "deadbeef", Label: "job", Content: "lost work"})
 			testassert.NoError(t, err)
 		}
+		awaitTerminal(t, h, session, completionID)
+		awaitQuiet(t, h, session) // the completion's run retires before the archive's quiescence check
+		f.cancel()
 
 		// Archive stamps the Session's archived time.
 		{
@@ -1498,7 +1492,7 @@ func TestPublicSnapshotOwnershipMatrix(t *testing.T) {
 		expectedFacts, err := json.Marshal(baselineFacts)
 		testassert.NoError(t, err)
 		kinds := map[harness.EntryKind]int{}
-		var relatedOperation, relatedMember, settlementWithUsage, assistantReferences, resultMetadata bool
+		var relatedMember, settlementWithUsage, assistantReferences, resultMetadata bool
 		for _, fact := range baselineFacts {
 			kinds[fact.Kind]++
 			switch fact.Kind {
@@ -1512,10 +1506,9 @@ func TestPublicSnapshotOwnershipMatrix(t *testing.T) {
 			case harness.EntryToolResult:
 				testassert.Require(t, fact.ToolResult != nil, "tool result fact fixture lost its payload: %+v", fact)
 				resultMetadata = resultMetadata || len(fact.ToolResult.Metadata) > 0
-			case harness.EntrySignal:
-				testassert.Require(t, fact.Signal != nil, "signal fact fixture lost its payload: %+v", fact)
-				relatedOperation = relatedOperation || fact.Signal.RelatedOperation != nil
-				relatedMember = relatedMember || fact.Signal.RelatedMember != nil
+			case harness.EntryBackgroundCompletion:
+				testassert.Require(t, fact.BackgroundCompletion != nil, "completion fact fixture lost its payload: %+v", fact)
+				relatedMember = relatedMember || fact.BackgroundCompletion.ID != ""
 			case harness.EntryCompaction:
 				testassert.Require(t, fact.Checkpoint != nil && len(fact.Checkpoint.Facts) > 0 && fact.Checkpoint.Facts[0].Usage != nil, "compaction fact fixture lost its usage: %+v", fact.Checkpoint)
 			case harness.EntryOperationSettlement:
@@ -1527,11 +1520,11 @@ func TestPublicSnapshotOwnershipMatrix(t *testing.T) {
 		testassert.Require(t, resultMetadata, "fixture never produced a tool result carrying tool-owned metadata")
 		for _, kind := range []harness.EntryKind{
 			harness.EntryInput, harness.EntryAssistant, harness.EntryToolResult,
-			harness.EntrySignal, harness.EntryCompaction, harness.EntryOperationSettlement,
+			harness.EntryBackgroundCompletion, harness.EntryCompaction, harness.EntryOperationSettlement,
 		} {
 			testassert.Require(t, kinds[kind] != 0, "fixture never produced a %s fact", kind)
 		}
-		testassert.Require(t, relatedOperation && relatedMember, "fixture never produced both signal reference shapes (related operation %v, related member %v)", relatedOperation, relatedMember)
+		testassert.Require(t, relatedMember, "fixture never produced the member reference shape")
 		testassert.Require(t, settlementWithUsage, "fixture never produced a settlement carrying its model and usage pointers")
 		var recordExpected []byte
 		for _, op := range baseline.Operations {
@@ -1626,16 +1619,10 @@ func TestPublicSnapshotOwnershipMatrix(t *testing.T) {
 				}
 				fact.ToolResult.AssistantEntry.EntryID = "mutated"
 				fact.ToolResult.Content = "mutated"
-			case fact.Signal != nil:
-				if fact.Signal.RelatedOperation != nil {
-					fact.Signal.RelatedOperation.SessionID = "mutated"
-					fact.Signal.RelatedOperation.OperationID = "mutated"
-				}
-				if fact.Signal.RelatedMember != nil {
-					fact.Signal.RelatedMember.Kind = "mutated"
-					fact.Signal.RelatedMember.ID = "mutated"
-				}
-				fact.Signal.Content = "mutated"
+			case fact.BackgroundCompletion != nil:
+				fact.BackgroundCompletion.ID = "mutated"
+				fact.BackgroundCompletion.Label = "mutated"
+				fact.BackgroundCompletion.Content = "mutated"
 			case fact.Checkpoint != nil:
 				fact.Checkpoint.Messages = nil
 				fact.Checkpoint.BoundaryEntryID = "mutated"

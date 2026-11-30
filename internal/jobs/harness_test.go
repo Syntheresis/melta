@@ -28,8 +28,8 @@ import (
 //  4. Releasing the callback lets the delivery finish the member and Harness
 //     Stop converges.
 //
-// The harness context is canceled before the stops so the gated delivery
-// takes the durable closed path, exactly as managed shutdown does.
+// The harness context is canceled before the stops so the gated delivery is
+// refused exactly as a message is, and nothing is recorded.
 func TestStopJobReaperBarrierAndHarnessStopDelivery(t *testing.T) {
 	j := openJobs(t, t.TempDir())
 	release := armTestReaper(t, j)
@@ -62,13 +62,12 @@ func TestStopJobReaperBarrierAndHarnessStopDelivery(t *testing.T) {
 			OnExit: func(ExitResult) {
 				close(callbackEntered)
 				<-callbackGate
-				deliveryErr <- h.DeliverBackgroundCompletion(context.Background(), sid, completionID, "job completed")
+				deliveryErr <- h.DeliverBackgroundCompletion(context.Background(), sid, completionID, harness.BackgroundCompletion{ID: jobID, Label: "job", Content: "job completed"})
 			},
 		})
 	}))
 
-	// The parent stops being receivable: the gated delivery commits the
-	// durable signal entry on the closed path, like managed shutdown.
+	// The parent stops being receivable: the gated delivery is refused.
 	hcancel()
 
 	// Phase 1: StopJob runs on its own goroutine so its return is observable.
@@ -129,5 +128,5 @@ func TestStopJobReaperBarrierAndHarnessStopDelivery(t *testing.T) {
 	case <-time.After(15 * time.Second):
 		t.Fatal("Stop did not converge after the delivery finished the member")
 	}
-	testassert.NoError(t, <-deliveryErr)
+	testassert.Require(t, (<-deliveryErr) != nil, "the closing Harness refused the completion")
 }

@@ -110,10 +110,10 @@ func (e *costEstimate) value() *float64 {
 // maintenance fact on a checkpoint or a settlement under the pricing captured
 // for the fact's own model; an unknown retry usage makes the estimate unknown.
 // Independently copied fork-prefix entries
-// (operationless envelopes) and every informational signal — background
-// completion reports included — contribute nothing, so a copied producer never
-// charges twice and a copied absent usage never turns a zero-cost fork
-// unknown. Tool results and inputs are not model producers.
+// (operationless envelopes) and background completion entries contribute
+// nothing, so a copied producer never charges twice and a copied absent usage
+// never turns a zero-cost fork unknown. Tool results and inputs are not model
+// producers.
 //
 // It returns one estimate per Operation identity and the Session estimate
 // summed over the same single walk, so one coherent SessionReadView needs one

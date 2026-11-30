@@ -98,39 +98,26 @@ func requestMessageRole(req model.Request) model.Role {
 	return req.Messages[len(req.Messages)-1].Role
 }
 
-// lifecycleFindRuntimeInput returns one Session's first runtime-origin input
+// lifecycleFindCompletion returns one Session's first background completion
 // entry whose text contains want, failing when absent.
-func lifecycleFindRuntimeInput(t *testing.T, th *toolsHarness, sessionID, want string) string {
+func lifecycleFindCompletion(t *testing.T, th *toolsHarness, sessionID, want string) string {
 	t.Helper()
 	entries, err := th.store.ReadEntries(context.Background(), sessionID, 0)
 	testassert.NoError(t, err)
 	for _, entry := range entries {
-		if entry.Kind != harness.EntryInput {
+		if entry.Kind != harness.EntryBackgroundCompletion {
 			continue
 		}
 		var wire struct {
 			OperationID string `json:"operation_id"`
-			Origin      string `json:"origin"`
-			Content     []struct {
-				Kind string `json:"kind"`
-				Text string `json:"text"`
-			} `json:"content"`
+			Content     string `json:"content"`
 		}
 		testassert.NoError(t, json.Unmarshal(entry.Payload, &wire))
-		if wire.Origin != "runtime" {
-			continue
-		}
-		text := ""
-		for _, part := range wire.Content {
-			if part.Kind == "text" {
-				text += part.Text
-			}
-		}
-		if strings.Contains(text, want) {
+		if strings.Contains(wire.Content, want) {
 			return wire.OperationID
 		}
 	}
-	t.Fatalf("no runtime-origin input containing %q on session %s", want, sessionID)
+	t.Fatalf("no background completion containing %q on session %s", want, sessionID)
 	return ""
 }
 
@@ -258,7 +245,7 @@ func testJobsAcrossSessions(t *testing.T, store harness.Storage) {
 
 	// Stopping Session A kills only A's job; B's job stays live.
 	testassert.NoError(t, th.h.Stop(context.Background(), sessionA))
-	completionOp := lifecycleFindRuntimeInput(t, th, sessionA, "Background process "+jobA)
+	completionOp := lifecycleFindCompletion(t, th, sessionA, "Background process "+jobA)
 	th.awaitSettled(sessionA, completionOp)
 
 	// B's job is still running and readable after A's stop.

@@ -58,6 +58,7 @@ func publicChildLaunch(root string) harness.LaunchChildRequest {
 		Content:         []model.ContentPart{{Kind: model.PartText, Text: "child"}},
 		OperationID:     "child-op-1",
 		ExtensionID:     "test.extension",
+		Label:           "child",
 		OutputLimit:     1024,
 		Report:          true,
 	}
@@ -245,7 +246,7 @@ func TestPublicLaunchChildSessionAutomaticCompaction(t *testing.T) {
 		testassert.Require(t, completionID != "" && completionID != launch.OperationID, "parent completion identity = %q", completionID)
 		{
 			rec := awaitTerminal(t, h, root, completionID)
-			testassert.Require(t, rec.State.Status == harness.OperationSuccess && rec.Admission.RequestKind == harness.RequestKindMessage, "parent completion operation: %+v", rec)
+			testassert.Require(t, rec.State.Status == harness.OperationSuccess && rec.Admission.RequestKind == harness.RequestKindBackgroundCompletion, "parent completion operation: %+v", rec)
 		}
 		select {
 		case closed := <-parentClose:
@@ -267,7 +268,8 @@ func TestPublicLaunchChildSessionAutomaticCompaction(t *testing.T) {
 			}
 			if observed.session == root && observed.operation == completionID {
 				got := texts(observed.request)
-				foundParent = len(got) == 2 && got[1] == "Session "+child+": success\nchild answer"
+				want := "<background-completion id=\"" + child + "\" label=\"child\">\nchild answer\n</background-completion>"
+				foundParent = len(got) == 2 && got[1] == want
 			}
 		}
 		testassert.Check(t, len(compactRequests) == 0, "ordinary first child turn compacted")
@@ -369,8 +371,12 @@ func TestPublicLaunchChildSessionAutomaticCompaction(t *testing.T) {
 		}
 		testassert.Require(t, pieceCount(secondOperation.State.Usage) && pieceCount(childQuiet.TotalUsage), "child compact usage missing: operation=%+v session=%+v", secondOperation.State.Usage, childQuiet.TotalUsage)
 		testassert.Require(t, len(observedPrepares) == 4 && observedPrepares[0].Session.Identity.SessionID == child && observedPrepares[1].Session.Identity.SessionID == root && observedPrepares[2].Session.Identity.SessionID == child && observedPrepares[3].Session.Identity.SessionID == child, "shared preparation lineage = %+v", observedPrepares)
-		for _, preparation := range observedPrepares {
-			testassert.Equal(t, preparation.RequestKind, harness.RequestKindMessage)
+		for i, preparation := range observedPrepares {
+			want := harness.RequestKindMessage
+			if i == 1 { // the parent completion's own admission
+				want = harness.RequestKindBackgroundCompletion
+			}
+			testassert.Equal(t, preparation.RequestKind, want)
 		}
 		assertForkSourceUnchanged(t, store, root, parentBefore)
 	})
@@ -558,7 +564,7 @@ func TestObservePublicJobAndChild(t *testing.T) {
 		beforeFinish, err := h.ReadSessionHeader(context.Background(), root)
 		testassert.NoError(t, err)
 		{
-			err := h.DeliverBackgroundCompletion(context.Background(), root, completionID, "job done")
+			err := h.DeliverBackgroundCompletion(context.Background(), root, completionID, harness.BackgroundCompletion{ID: "deadbeef", Label: "job", Content: "job done"})
 			testassert.NoError(t, err)
 		}
 		afterFinish, err := h.ReadSessionHeader(context.Background(), root)

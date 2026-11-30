@@ -2,7 +2,6 @@ package melta
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -40,7 +39,7 @@ func (s *stubStopper) StopJob(sessionID, jobID string) {
 	if s.h == nil {
 		return
 	}
-	s.deliverErr = s.h.DeliverBackgroundCompletion(context.Background(), sessionID, s.completionID, s.content)
+	s.deliverErr = s.h.DeliverBackgroundCompletion(context.Background(), sessionID, s.completionID, harness.BackgroundCompletion{ID: jobID, Label: "job", Content: s.content})
 }
 
 // The remaining jobsService methods are inert for these rows: the stop seam
@@ -171,7 +170,7 @@ func TestRuntimeJobsSeamIsDirectlyBound(t *testing.T) {
 			testassert.Require(t, len(got) == 1 && got[0] == session.Identity.SessionID+"/0a1b2c3d", "constructed service stops = %v, want the live job", got)
 		}
 		testassert.Require(t, len(exported.stopped) == 0, "exported seam value stops = %v, want none", exported.stopped)
-		testassert.Require(t, constructed.deliverErr == nil, "stopped job delivery: %v", constructed.deliverErr)
+		testassert.Require(t, constructed.deliverErr != nil, "the closing Harness must refuse the stopped job delivery")
 	})
 }
 
@@ -235,12 +234,12 @@ func awaitSignal(t *testing.T, ch chan struct{}, what string) {
 // TestRuntimeShutdownJoinsRealJobsWorkGroup extends the owner shutdown rows to
 // a REAL jobs manager and a real background shell process started through the
 // real run_command tool over the ordinary admission path. The wrapped exit
-// callback parks twice: before the original delivery (no durable completion,
-// no service close, lock held) and after it returns (completion durable and
-// the Harness member joined, while the owner's real jobs close stays joined on
-// the manager workgroup with storage and lock still open). Releasing the
-// callback converges the manager, then storage closes and the lock releases in
-// order.
+// callback parks twice: before the original delivery (nothing recorded, no
+// service close, lock held) and after it returns (the closing Harness refused
+// the completion and the Harness member joined, while the owner's real jobs
+// close stays joined on the manager workgroup with storage and lock still
+// open). Releasing the callback converges the manager, then storage closes and
+// the lock releases in order.
 func TestRuntimeShutdownJoinsRealJobsWorkGroup(t *testing.T) {
 	ctx := context.Background()
 	e := newOwnerEnv(t)
@@ -318,7 +317,7 @@ func TestRuntimeShutdownJoinsRealJobsWorkGroup(t *testing.T) {
 	}
 	{
 		completions := completionsOf(store, sessionID)
-		testassert.Require(t, len(completions) == 1 && completions[0].memberKind == "job" && completions[0].memberID == probe.jobID && completions[0].content != "", "completions after delivery = %+v, want the job %s with its report", completions, probe.jobID)
+		testassert.Require(t, len(completions) == 0, "completions after delivery = %+v, want the closing Harness to record nothing", completions)
 		testassert.Require(t, eventsNamed(e.events.all(), "jobclose:return") == 0 && eventsNamed(e.events.all(), "close:core") == 0, "service events after delivery = %v, want the jobs close still joined and no storage close", e.events.all())
 		testassert.Require(t, lockHeld(), "ownership lock after delivery = free, want it still held")
 		select {
@@ -347,50 +346,10 @@ func TestRuntimeShutdownJoinsRealJobsWorkGroup(t *testing.T) {
 	e.assertLockReleased(t)
 }
 
-// TestRuntimeShutdownDeliversLiveJobCompletion pins the managed-shutdown
-// convergence: Close stops the live background group, whose stop delivers the
-// job's completion, so the durable background_completion signal entry is
-// recorded before the Harness wait has converged and shutdown returns.
-func TestRuntimeShutdownDeliversLiveJobCompletion(t *testing.T) {
-	ctx := context.Background()
-	_, r, store, stopper, sessionID := startLiveJobRuntime(t, storage.NewMemory(), "job stopped")
-
-	testassert.NoError(t, r.Close(ctx))
-	testassert.Require(t, stopper.deliverErr == nil, "stopped job delivery: %v", stopper.deliverErr)
-
-	entries, err := store.ReadEntries(ctx, sessionID, 0)
-	testassert.NoError(t, err)
-	found := false
-	for _, entry := range entries {
-		if entry.Kind != harness.EntrySignal {
-			continue
-		}
-		var wire struct {
-			Signal        string `json:"signal"`
-			Content       string `json:"content"`
-			RelatedMember *struct {
-				Kind string `json:"kind"`
-				ID   string `json:"id"`
-			} `json:"related_member"`
-		}
-		testassert.NoError(t, json.Unmarshal(entry.Payload, &wire))
-		if wire.Signal != "background_completion" {
-			continue
-		}
-		found = true
-		testassert.Require(t, wire.Content == "job stopped" && wire.RelatedMember != nil && wire.RelatedMember.Kind == "job" && wire.RelatedMember.ID == "0a1b2c3d", "got %v, want %v; completion signal member = %+v, want the job member 0a1b2c3d", wire.Content, "job stopped", wire.RelatedMember)
-	}
-	testassert.Require(t, found, "shutdown with a live job recorded no background_completion signal entry")
-}
-
 // TestRuntimeShutdownStopsJobsBeforeStorageClose pins the disposal order of one
-// managed shutdown. The unparked sibling proves the stop runs while both the
-// jobs service and its storage are still open (the delivery succeeded) and the
-// jobs service Close runs before the storage Close. The parked row holds the
-// stopped job's required terminal completion transaction at its real
-// commit-return boundary over both stores: the durable completion is observable
-// while Close stays joined behind it and no service closer has run; only after
-// the release do the disposals record stopjob → close:jobs → close:core.
+// managed shutdown: the stop runs while both the jobs service and its storage
+// are still open, the closing Harness refuses the job's completion, and the
+// jobs service Close runs before the storage Close.
 func TestRuntimeShutdownStopsJobsBeforeStorageClose(t *testing.T) {
 	ctx := context.Background()
 
@@ -398,58 +357,8 @@ func TestRuntimeShutdownStopsJobsBeforeStorageClose(t *testing.T) {
 		e, r, _, stopper, _ := startLiveJobRuntime(t, storage.NewMemory(), "job stopped")
 
 		testassert.NoError(t, r.Close(ctx))
-		testassert.Require(t, stopper.deliverErr == nil, "stopped job delivery: %v", stopper.deliverErr)
+		testassert.Require(t, stopper.deliverErr != nil, "the closing Harness must refuse the stopped job delivery")
 		events := e.events.all()
 		testassert.Require(t, orderedSubset(events, "stopjob", "close:jobs", "close:core"), "shutdown events = %v, want the stop, then the jobs service close, then the storage close", events)
-	})
-
-	eachPrepStore(t, func(t *testing.T, store harness.Storage) {
-		t.Run("no closer runs before the held terminal commit", func(t *testing.T) {
-			gated := newGatedStore(store)
-			e, r, _, stopper, sessionID := startLiveJobRuntime(t, gated, "job stopped")
-			gated.armPostCommit(1)
-			closeDone := make(chan error, 1)
-			t.Cleanup(func() { // a failed row must never leave the joined Close parked
-				gated.releaseAll()
-				bound, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-				defer cancel()
-				_ = r.Close(bound) // repeat callers join the shared shutdown
-			})
-			go func() { closeDone <- r.Close(ctx) }()
-
-			select {
-			case <-gated.parked:
-			case <-time.After(10 * time.Second):
-				t.Fatal("the stopped job's terminal completion transaction never committed")
-			}
-
-			// The committed completion is durable at the frozen return
-			// boundary, while shutdown is still joined behind it.
-			completions := completionsOf(gated, sessionID)
-			testassert.Require(t, len(completions) == 1 && completions[0].memberKind == "job" && completions[0].memberID == "0a1b2c3d" && completions[0].content == "job stopped", "committed completion while held = %+v, want the job 0a1b2c3d with its report", completions)
-			select {
-			case err := <-closeDone:
-				t.Fatalf("Close returned while the terminal completion transaction was still held (%v)", err)
-			default:
-			}
-			// The stop already ran, and no service closer has started before
-			// the held terminal commit returns.
-			testassert.Equal(t, eventsNamed(e.events.all(), "stopjob"), 1)
-			{
-				closes := eventsNamedList(e.events.all(), "close")
-				testassert.Require(t, len(closes) == 0, "service closes before the held terminal commit = %v, want none", closes)
-			}
-
-			gated.releaseGate()
-			select {
-			case err := <-closeDone:
-				testassert.NoError(t, err)
-			case <-time.After(10 * time.Second):
-				t.Fatal("Close never converged after the terminal commit was released")
-			}
-			testassert.Require(t, stopper.deliverErr == nil, "stopped job delivery: %v", stopper.deliverErr)
-			events := e.events.all()
-			testassert.Require(t, orderedSubset(events, "stopjob", "close:jobs", "close:core"), "shutdown events = %v, want the stop, then the jobs service close, then the storage close", events)
-		})
 	})
 }

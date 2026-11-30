@@ -97,7 +97,7 @@ func (h *Harness) Fork(ctx context.Context, req ForkRequest) (ForkResult, error)
 		Identity:       SessionIdentity{SessionID: destID, Workspace: view.Identity.Workspace},
 		Inputs:         view.State.Inputs,
 		ExtensionState: view.State.ExtensionState,
-	}, RequestKindMessage, content)
+	}, RequestKindMessage, EntryRef{}, content)
 	if err != nil {
 		return ForkResult{}, err
 	}
@@ -209,10 +209,10 @@ func (h *Harness) forkExisting(ctx context.Context, req ForkRequest) (ForkResult
 // committed canonical input entry independent of its origin, creates the
 // destination Session with source Workspace/current Agent type and
 // source/boundary lineage, copies only the strict-before-boundary input,
-// assistant, tool_result, signal, and compaction entries under new
-// identities — clearing source Operation ownership and usage and rewriting
-// copied references, with copied signal source Operations informational only
-// — excludes Operation settlements and every source Operation register,
+// assistant, tool_result, background_completion, and compaction entries under
+// new identities — clearing source Operation ownership and usage and
+// rewriting copied references — excludes Operation settlements and every
+// source Operation register,
 // points the destination projection at the last copied compaction entry, and
 // runs the shared in-transaction destination admission producer with the
 // caller's replacement origin/provenance and the freshly prepared capture.
@@ -325,9 +325,9 @@ func (h *Harness) forkTransaction(tx Transaction, destID string, view SessionRec
 // copyForkEntry copies one eligible source entry into the destination under
 // a new identity: source Operation ownership and usage are cleared, copied
 // entry references are rewritten to the copied identities, and a copied
-// signal's source Operation stays informational history. Operation
-// settlements are excluded. A nil return with no error marks an excluded
-// entry.
+// background completion keeps its member identity and content without
+// ownership. Operation settlements are excluded. A nil return with no error
+// marks an excluded entry.
 func copyForkEntry(tx Transaction, destID, sourceID string, decoded graphEntry, entryIDs, resultIDs map[string]string) (*graphEntry, error) {
 	var draft EntryDraft
 	switch {
@@ -385,19 +385,18 @@ func copyForkEntry(tx Transaction, destID, sourceID string, decoded graphEntry, 
 			return nil, err
 		}
 		draft = EntryDraft{SessionID: destID, ID: newID, Kind: EntryToolResult, Payload: payload}
-	case decoded.Signal != nil:
+	case decoded.BackgroundCompletion != nil:
 		newID, err := newHexID()
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrStorage, err)
 		}
-		copied := *decoded.Signal
+		copied := *decoded.BackgroundCompletion
 		copied.SessionID, copied.EntryID, copied.OperationID = destID, newID, ""
-		// the related source Operation remains informational history
-		payload, err := encodeSignalEntry(copied)
+		payload, err := encodeBackgroundCompletionEntry(copied)
 		if err != nil {
 			return nil, err
 		}
-		draft = EntryDraft{SessionID: destID, ID: newID, Kind: EntrySignal, Payload: payload}
+		draft = EntryDraft{SessionID: destID, ID: newID, Kind: EntryBackgroundCompletion, Payload: payload}
 	case decoded.Compaction != nil:
 		newID, err := newHexID()
 		if err != nil {

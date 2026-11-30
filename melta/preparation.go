@@ -532,7 +532,7 @@ func (p *preparation) concretePrepare(ctx context.Context, req harness.Preparati
 		})
 	}
 	workspace := req.Session.Identity.Workspace
-	return capture, p.concreteOpener(transport, compactTransport, req.Session.Identity, workspace, catalog, names, overridden, subprocessEnv), nil
+	return capture, p.concreteOpener(transport, compactTransport, req.Session.Identity, workspace, catalog, names, overridden, req.TurnEntry, subprocessEnv), nil
 }
 
 // projectedShell reads SHELL from the same child-environment projection the
@@ -727,9 +727,15 @@ func wireDebugDir(location string) string {
 // producer and nil snapshot fail-closed shapes unchanged. The shared
 // advertisement gate rejects unknown names before dispatch; retry
 // classification and disposal belong to the shared machinery.
-func (p *preparation) concreteOpener(transport, compactTransport preparedTransport, session harness.SessionIdentity, workspace string, catalog []model.ToolDefinition, visible []string, overridden map[string]bool, subprocessEnv func(context.Context) ([]string, error)) openInvocation {
+func (p *preparation) concreteOpener(transport, compactTransport preparedTransport, session harness.SessionIdentity, workspace string, catalog []model.ToolDefinition, visible []string, overridden map[string]bool, turnEntry harness.EntryRef, subprocessEnv func(context.Context) ([]string, error)) openInvocation {
 	return func(_ context.Context, admission harness.OperationAdmission, sel selection, request harness.InvocationRequest) harness.InvocationExecution {
-		sessionID := admission.AdmittedEntry.SessionID
+		entry := admission.AdmittedEntry
+		if entry == (harness.EntryRef{}) {
+			entry = turnEntry
+		}
+		if entry.SessionID == "" { // no turn: the tools get the Session alone and a file change fails closed
+			entry.SessionID = admission.SessionID
+		}
 		tc := ToolContext{
 			Session:       session,
 			Model:         sel.candidate.Model,
@@ -737,9 +743,9 @@ func (p *preparation) concreteOpener(transport, compactTransport preparedTranspo
 			OperationID:   admission.OperationID,
 			InvocationID:  request.ID,
 			Purpose:       request.Purpose,
-			AdmittedEntry: admission.AdmittedEntry,
+			AdmittedEntry: entry,
 			Invocation:    sel.invocation,
-			Background:    &boundBackground{bridge: p.background, sessionID: sessionID},
+			Background:    &boundBackground{bridge: p.background, sessionID: admission.SessionID},
 			SubprocessEnv: subprocessEnv,
 		}
 		attemptTransport := transport

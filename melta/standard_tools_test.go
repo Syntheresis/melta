@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Syntheresis/melta/extension"
 	"github.com/Syntheresis/melta/harness"
 	"github.com/Syntheresis/melta/internal/storage"
 	"github.com/Syntheresis/melta/internal/testassert"
@@ -45,6 +46,20 @@ func TestStandardToolErrorDiagnosticsAreBounded(t *testing.T) {
 	testassert.Require(t, got.Result.Status == model.ResultError && len(got.Result.Content) == maxDiagnosticBytes && got.Evidence == harness.ExecutionUnknown, "mutation outcome = %+v", got)
 	got = backgroundStartOutcome("call", longError)
 	testassert.Require(t, got.Result.Status == model.ResultError && len(got.Result.Content) == maxDiagnosticBytes, "background outcome = %+v", got)
+}
+
+// TestWriteFileWithoutTurnEntryFailsClosed proves the turn reference rule: a
+// Session-only entry (a completion with no turn) lets write_file fail with the
+// extension closed class and write nothing.
+func TestWriteFileWithoutTurnEntryFailsClosed(t *testing.T) {
+	workspace := t.TempDir()
+	tools := newStandardTools(t.TempDir(), nil, newLiveToolOutput(newObservation()))
+	tc := callToolContext(workspace)
+	tc.AdmittedEntry = harness.EntryRef{SessionID: testSessionID}
+	result := tools["write_file"](context.Background(), tc, makeCall(t, "write_file", `{"path":"closed.txt","content":"x"}`))
+	testassert.Require(t, result.Result.Status == model.ResultError && strings.Contains(result.Result.Content, extension.ErrClosed.Error()), "write_file outcome = %+v, want the extension closed refusal", result)
+	_, err := os.Stat(filepath.Join(workspace, "closed.txt"))
+	testassert.Require(t, errors.Is(err, os.ErrNotExist), "write_file wrote a file without a turn entry: %v", err)
 }
 
 func TestStandardToolInvalidNumericArgumentsReturnErrors(t *testing.T) {

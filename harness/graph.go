@@ -11,13 +11,13 @@ import (
 // envelope plus exactly one typed decoded payload, selected by the envelope
 // kind.
 type graphEntry struct {
-	Envelope   Entry
-	Input      *inputEntry
-	Assistant  *assistantEntry
-	ToolResult *toolResultEntry
-	Signal     *signalEntry
-	Settlement *operationSettlementEntry
-	Compaction *contextCheckpointEntry
+	Envelope             Entry
+	Input                *inputEntry
+	Assistant            *assistantEntry
+	ToolResult           *toolResultEntry
+	BackgroundCompletion *backgroundCompletionEntry
+	Settlement           *operationSettlementEntry
+	Compaction           *contextCheckpointEntry
 }
 
 // sessionGraph is the owned decoded view of one Session: the Session record,
@@ -141,10 +141,10 @@ func decodeGraphEntry(sessionID string, env Entry) (graphEntry, error) {
 		if v, err = decodeToolResultEntry(env); err == nil {
 			entry.ToolResult = &v
 		}
-	case EntrySignal:
-		var v signalEntry
-		if v, err = decodeSignalEntry(env); err == nil {
-			entry.Signal = &v
+	case EntryBackgroundCompletion:
+		var v backgroundCompletionEntry
+		if v, err = decodeBackgroundCompletionEntry(env); err == nil {
+			entry.BackgroundCompletion = &v
 		}
 	case EntryOperationSettlement:
 		var v operationSettlementEntry
@@ -357,9 +357,10 @@ func (v *graphValidation) validateSessionState() error {
 // validateEntryOwnership verifies every owned entry names an existing
 // Operation register of this Session, and the one durable input rule: an
 // Operation-owned input is exactly its owning message Operation's admitted
-// entry. A compact Operation owns no input and an extra input under a message
-// Operation is corruption; independently copied inputs omit Operation
-// ownership and stay valid.
+// entry. A compact or background_completion Operation owns no input and an
+// extra input under a message Operation is corruption; independently copied
+// inputs omit Operation ownership and stay valid. A background_completion
+// entry is owned by a background_completion Operation.
 func (v *graphValidation) validateEntryOwnership() error {
 	for _, entry := range v.graph.Entries {
 		if entry.Envelope.OperationID == "" {
@@ -368,6 +369,12 @@ func (v *graphValidation) validateEntryOwnership() error {
 		op, ok := v.opsByID[entry.Envelope.OperationID]
 		if !ok {
 			return v.corrupt("entry %s is owned by unknown Operation %q", entry.Envelope.ID, entry.Envelope.OperationID)
+		}
+		if entry.BackgroundCompletion != nil {
+			if op.Admission.RequestKind != RequestKindBackgroundCompletion {
+				return v.corrupt("background completion entry %s is owned by operation %q of kind %s", entry.Envelope.ID, op.Admission.OperationID, op.Admission.RequestKind)
+			}
+			continue
 		}
 		if entry.Input == nil {
 			continue
@@ -416,8 +423,8 @@ func (v *graphValidation) collectReservations() error {
 
 // validateReservations requires every reservation naming a committed entry to
 // name exactly that call's terminal tool result: a collision with a
-// differently-owned result or with an input, assistant, signal, or settlement
-// entry is corruption. Operation-owned reservations without a committed
+// differently-owned result or with an input, assistant, background
+// completion, or settlement entry is corruption. Operation-owned reservations without a committed
 // result are the valid pending and unresolved shapes; a copied prefix call's
 // reservation is a rewritten reference that must resolve inside the copied
 // prefix, so it may never stay uncommitted.
@@ -442,11 +449,9 @@ func (v *graphValidation) validateReservations() error {
 }
 
 // validateForkPrefixOwnership verifies the copied-prefix shape: a non-fork
-// Session carries no operationless entries except background_completion
-// signals (child-lineage completion history, allowed on every Session and
-// exempt from prefix ordering), and in a fork every other operationless entry
-// precedes every operation-owned entry, so the copied prefix stays a strict
-// sequence prefix.
+// Session carries no operationless entries, and in a fork every operationless
+// entry precedes every operation-owned entry, so the copied prefix stays a
+// strict sequence prefix.
 func (v *graphValidation) validateForkPrefixOwnership() error {
 	fork := v.graph.Session.Identity.SourceSessionID != ""
 	var maxCopiedSeq, minOwnedSeq int64
@@ -456,9 +461,6 @@ func (v *graphValidation) validateForkPrefixOwnership() error {
 			if minOwnedID == "" || entry.Envelope.Sequence < minOwnedSeq {
 				minOwnedSeq, minOwnedID = entry.Envelope.Sequence, entry.Envelope.ID
 			}
-			continue
-		}
-		if entry.Signal != nil && entry.Signal.Signal == SignalBackgroundCompletion {
 			continue
 		}
 		if !fork {
@@ -476,9 +478,8 @@ func (v *graphValidation) validateForkPrefixOwnership() error {
 
 // validateEntryReferences verifies the reference rules that fall outside one
 // Operation's accounting: a copied fork-prefix tool result resolves inside
-// the copied prefix, an owned signal's related Operation resolves inside the
-// owning Session while a copied signal's informational history may not, and
-// a compaction entry's boundary names an in-session entry strictly before it.
+// the copied prefix and a compaction entry's boundary names an in-session
+// entry strictly before it.
 func (v *graphValidation) validateEntryReferences() error {
 	for _, entry := range v.graph.Entries {
 		switch {
@@ -503,14 +504,6 @@ func (v *graphValidation) validateEntryReferences() error {
 			}
 			if entry.Envelope.ID != call.ResultEntryID {
 				return v.corrupt("copied tool result %s does not equal its reservation %q", entry.Envelope.ID, call.ResultEntryID)
-			}
-		case entry.Envelope.OperationID != "" && entry.Signal != nil:
-			related := entry.Signal.RelatedOperation
-			if related.SessionID != v.sessionID {
-				return v.corrupt("signal entry %s references its related operation outside the owning Session", entry.Envelope.ID)
-			}
-			if _, ok := v.opsByID[related.OperationID]; !ok {
-				return v.corrupt("signal entry %s references missing related operation %q", entry.Envelope.ID, related.OperationID)
 			}
 		case entry.Compaction != nil:
 			boundary, ok := v.entryByID[entry.Compaction.BoundaryEntryID]
@@ -550,13 +543,15 @@ func (v *graphValidation) validateEntryReferences() error {
 // validateOperation verifies one Operation's admission reference, tool-call
 // exactly-once accounting, terminal/settlement agreement, and usage totals.
 // The request kind selects the admitted-input rule: a message Operation
-// requires its self-owned input entry, a compact Operation requires none.
+// requires its self-owned input entry, a compact or background_completion
+// Operation requires none, and a background_completion Operation owns exactly
+// one completion entry.
 func (v *graphValidation) validateOperation(op *OperationRecord) error {
 	opID := op.Admission.OperationID
 
-	if op.Admission.RequestKind == RequestKindCompact {
+	if op.Admission.RequestKind == RequestKindCompact || op.Admission.RequestKind == RequestKindBackgroundCompletion {
 		if op.Admission.AdmittedEntry != (EntryRef{}) {
-			return v.corrupt("compact operation %q carries an admitted input entry %q", opID, op.Admission.AdmittedEntry.EntryID)
+			return v.corrupt("%s operation %q carries an admitted input entry %q", op.Admission.RequestKind, opID, op.Admission.AdmittedEntry.EntryID)
 		}
 	} else {
 		admitted, ok := v.entryByID[op.Admission.AdmittedEntry.EntryID]
@@ -568,6 +563,17 @@ func (v *graphValidation) validateOperation(op *OperationRecord) error {
 		}
 		if admitted.Envelope.OperationID != opID {
 			return v.corrupt("operation %q admits entry %s owned by operation %q, not itself", opID, admitted.Envelope.ID, admitted.Envelope.OperationID)
+		}
+	}
+	if op.Admission.RequestKind == RequestKindBackgroundCompletion {
+		completions := 0
+		for _, i := range v.entriesByOp[opID] {
+			if v.graph.Entries[i].BackgroundCompletion != nil {
+				completions++
+			}
+		}
+		if completions != 1 {
+			return v.corrupt("background_completion operation %q owns %d completion entries, want exactly one", opID, completions)
 		}
 	}
 
@@ -1050,14 +1056,14 @@ func (v *graphValidation) validateConversationEdits(what string, evidence *Reque
 // conversationBearingEntryKind reports whether one committed entry projects
 // into the canonical conversation view a request consumes.
 func conversationBearingEntryKind(entry graphEntry) bool {
-	return entry.Input != nil || entry.Assistant != nil || entry.ToolResult != nil || entry.Signal != nil || entry.Compaction != nil
+	return entry.Input != nil || entry.Assistant != nil || entry.ToolResult != nil || entry.BackgroundCompletion != nil || entry.Compaction != nil
 }
 
 // messageBearingEntryKind reports whether one committed entry contributes an
 // ordinary message to the projection; a checkpoint contributes its owned
 // messages through the named register entry instead.
 func messageBearingEntryKind(entry graphEntry) bool {
-	return entry.Input != nil || entry.Assistant != nil || entry.ToolResult != nil || entry.Signal != nil
+	return entry.Input != nil || entry.Assistant != nil || entry.ToolResult != nil || entry.BackgroundCompletion != nil
 }
 
 // validateRunningRequestState enforces the one suspended request state: its

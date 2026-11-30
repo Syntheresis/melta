@@ -28,7 +28,7 @@ func TestAuthorTaskFrozenStart(t *testing.T) {
 			return extension.Result{Value: []byte(`[{"kind":"job","id":"j","starter":"agents"}]`)}, nil
 		}
 		start, err := extension.DecodeSessionStart(args)
-		if method != "start" || err != nil || !reflect.DeepEqual(start.Inputs, harness.SessionInputs{}) || string(start.InitialState) != `{"agent":"explore"}` || !start.Report || start.OutputLimit != 15360 || !reflect.DeepEqual(start.Input, []model.ContentPart{{Kind: model.PartText, Text: "work"}}) {
+		if method != "start" || err != nil || !reflect.DeepEqual(start.Inputs, harness.SessionInputs{}) || string(start.InitialState) != `{"agent":"explore"}` || start.Label != "work" || !start.Report || start.OutputLimit != 15360 || !reflect.DeepEqual(start.Input, []model.ContentPart{{Kind: model.PartText, Text: "work"}}) {
 			t.Fatalf("start = %#v, %v", start, err)
 		}
 		return extension.Result{}, &extension.CallError{Err: errors.New("failed"), Partial: []byte(`{"session_id":"child"}`)}

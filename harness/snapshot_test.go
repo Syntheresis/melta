@@ -95,8 +95,7 @@ func factFixtureGraph() *testGraph {
 	assistant2.ToolCalls = nil
 	assistant2.Usage = &UsageCount{InputTokens: 3, CachedInputTokens: 1, OutputTokens: 2}
 
-	signal := validSignalEntry(testOpID)
-	signal.EntryID = hexID(6)
+	completionOp, completionEntries := settledBackgroundCompletion("op-completion", hexID(10), hexID(11), 10)
 
 	settlement1 := validSettlementEntry()
 	settlement1.EntryID = hexID(7)
@@ -110,26 +109,21 @@ func factFixtureGraph() *testGraph {
 	settlement2.EntryID = hexID(9)
 	settlement2.OperationID = "op-compact"
 
-	background := validBackgroundCompletionEntry()
-	background.EntryID = hexID(10)
-
 	entry := func(id string, operationID string, kind EntryKind, seq int64) Entry {
 		return Entry{SessionID: testSessionID, ID: id, OperationID: operationID, Kind: kind, Sequence: seq, CommittedAt: testTime}
 	}
 	return &testGraph{
 		session: session,
-		ops:     []OperationRecord{op1, op2},
-		entries: []testEntry{
+		ops:     []OperationRecord{op1, op2, completionOp},
+		entries: append([]testEntry{
 			{env: entry(hexID(1), testOpID, EntryInput, 1), input: &input},
 			{env: entry(hexID(2), testOpID, EntryAssistant, 2), assistant: &assistant1},
 			{env: entry(testResultID, testOpID, EntryToolResult, 4), toolResult: &result},
 			{env: entry(hexID(5), testOpID, EntryAssistant, 5), assistant: &assistant2},
-			{env: entry(hexID(6), testOpID, EntrySignal, 6), signal: &signal},
 			{env: entry(hexID(7), testOpID, EntryOperationSettlement, 7), settlement: &settlement1},
 			{env: entry(hexID(8), "op-compact", EntryCompaction, 8), compaction: &compaction},
 			{env: entry(hexID(9), "op-compact", EntryOperationSettlement, 9), settlement: &settlement2},
-			{env: entry(hexID(10), "", EntrySignal, 10), signal: &background},
-		},
+		}, completionEntries...),
 	}
 }
 
@@ -357,8 +351,8 @@ func TestHistoryViewFactUnionAndOwnership(t *testing.T) {
 		facts := view.HistoryFacts(historyHeaderIDs(headers))
 
 		wantKinds := []EntryKind{
-			EntryInput, EntryAssistant, EntryToolResult, EntryAssistant, EntrySignal,
-			EntryOperationSettlement, EntryCompaction, EntryOperationSettlement, EntrySignal,
+			EntryInput, EntryAssistant, EntryToolResult, EntryAssistant,
+			EntryOperationSettlement, EntryCompaction, EntryOperationSettlement, EntryBackgroundCompletion, EntryOperationSettlement,
 		}
 		testassert.Equal(t, len(facts), len(wantKinds))
 		for i, fact := range facts {
@@ -367,12 +361,12 @@ func TestHistoryViewFactUnionAndOwnership(t *testing.T) {
 				present := 0
 				var kind EntryKind
 				for member, isKind := range map[EntryKind]bool{
-					EntryInput:               fact.Input != nil,
-					EntryAssistant:           fact.Assistant != nil,
-					EntryToolResult:          fact.ToolResult != nil,
-					EntrySignal:              fact.Signal != nil,
-					EntryCompaction:          fact.Checkpoint != nil,
-					EntryOperationSettlement: fact.Settlement != nil,
+					EntryInput:                fact.Input != nil,
+					EntryAssistant:            fact.Assistant != nil,
+					EntryToolResult:           fact.ToolResult != nil,
+					EntryBackgroundCompletion: fact.BackgroundCompletion != nil,
+					EntryCompaction:           fact.Checkpoint != nil,
+					EntryOperationSettlement:  fact.Settlement != nil,
 				} {
 					if isKind {
 						present++
@@ -391,17 +385,18 @@ func TestHistoryViewFactUnionAndOwnership(t *testing.T) {
 		testassert.Require(t, call.ID == "call-1" && call.Ordinal == 0 && call.Name == "echo" && call.ResultEntryID == testResultID && call.Extra["call"] != nil, "tool call record = %+v", call)
 		testassert.Require(t, facts[2].ToolResult != nil && string(facts[2].ToolResult.Metadata) == `{"n":1}` && facts[2].ToolResult.AssistantEntry.EntryID == hexID(2), "tool result fact = %+v", facts[2])
 		testassert.Require(t, facts[3].Assistant != nil && facts[3].Assistant.Usage != nil && *facts[3].Assistant.Usage == (UsageCount{InputTokens: 3, CachedInputTokens: 1, OutputTokens: 2}), "completing assistant fact = %+v", facts[3])
-		testassert.Require(t, facts[4].Signal != nil && facts[4].Signal.Signal == SignalInterruption && facts[4].Signal.RelatedOperation != nil && facts[4].Signal.RelatedOperation.OperationID == testOpID, "owned signal fact = %+v", facts[4])
-		testassert.Require(t, facts[5].Settlement != nil && facts[5].Settlement.Status == OperationSuccess, "settlement fact = %+v", facts[5])
-		testassert.Require(t, facts[6].Checkpoint != nil && facts[6].Checkpoint.BoundaryEntryID == testResultID && facts[6].Checkpoint.Facts[0].Usage != nil, "compaction fact = %+v", facts[6])
-		testassert.Require(t, facts[8].Signal != nil && facts[8].Signal.RelatedMember != nil && facts[8].Signal.OperationID == "", "background completion fact = %+v", facts[8])
+		testassert.Require(t, facts[4].Settlement != nil && facts[4].Settlement.Status == OperationSuccess, "settlement fact = %+v", facts[4])
+		testassert.Require(t, facts[5].Checkpoint != nil && facts[5].Checkpoint.BoundaryEntryID == testResultID && facts[5].Checkpoint.Facts[0].Usage != nil, "compaction fact = %+v", facts[5])
+		testassert.Require(t, facts[6].Settlement != nil && facts[6].Settlement.OperationID == "op-compact", "compaction settlement fact = %+v", facts[6])
+		testassert.Require(t, facts[7].BackgroundCompletion != nil && facts[7].BackgroundCompletion.ID == otherSession() && facts[7].BackgroundCompletion.Label == "child", "owned completion fact = %+v", facts[7])
+		testassert.Require(t, facts[8].Settlement != nil && facts[8].Settlement.OperationID == "op-completion", "completion settlement fact = %+v", facts[8])
 
 		// The composed view is coherent: sorted Operation summaries, no busy
 		// state, a fresh coordinator's zero local revision, and the owned
 		// register totals.
 		sessionView, err := h.ReadSessionView(context.Background(), testSessionID)
 		testassert.NoError(t, err)
-		testassert.Require(t, len(sessionView.Operations) == 2 && sessionView.Operations[0].OperationID == testOpID && sessionView.Operations[1].OperationID == "op-compact" && (!sessionView.History.ExecutionBusy && sessionView.History.Revision.LocalRevision == 0 && len(sessionView.Steering) == 0 && len(sessionView.Queued) == 0 && len(sessionView.Background) == 0), "operations = %+v; session view state = busy %v local %d steering %d queued %d background %d", sessionView.Operations, sessionView.History.ExecutionBusy, sessionView.History.Revision.LocalRevision, len(sessionView.Steering), len(sessionView.Queued), len(sessionView.Background))
+		testassert.Require(t, len(sessionView.Operations) == 3 && sessionView.Operations[0].OperationID == testOpID && sessionView.Operations[1].OperationID == "op-compact" && sessionView.Operations[2].OperationID == "op-completion" && (!sessionView.History.ExecutionBusy && sessionView.History.Revision.LocalRevision == 0 && len(sessionView.Steering) == 0 && len(sessionView.Queued) == 0 && len(sessionView.Background) == 0), "operations = %+v; session view state = busy %v local %d steering %d queued %d background %d", sessionView.Operations, sessionView.History.ExecutionBusy, sessionView.History.Revision.LocalRevision, len(sessionView.Steering), len(sessionView.Queued), len(sessionView.Background))
 		wantUsage := UsageTotals{ByModel: []ModelUsage{{
 			Model: testModelRef(),
 			Usage: UsageCount{InputTokens: 4, CachedInputTokens: 2, OutputTokens: 3},

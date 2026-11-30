@@ -2,7 +2,6 @@ package harness
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -37,12 +36,22 @@ func cachedCoordinator(t *testing.T, h *Harness, sessionID string) *coordinator 
 	return c
 }
 
-// closeBackgroundMode forces the not-receivable closed mode on one
-// coordinator, the shape a stopping or closed group presents.
-func closeBackgroundMode(c *coordinator) {
-	c.mu.Lock()
-	c.memberStop = &backgroundMember{done: make(chan struct{})}
-	c.mu.Unlock()
+// storedCompletions reads every background completion entry of one Session
+// straight from durable storage, in committed order.
+func storedCompletions(t *testing.T, store *graphStorage, sessionID string) []backgroundCompletionEntry {
+	t.Helper()
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	var out []backgroundCompletionEntry
+	for _, env := range store.entries[sessionID] {
+		if env.Kind != EntryBackgroundCompletion {
+			continue
+		}
+		v, err := decodeBackgroundCompletionEntry(env)
+		testassert.Require(t, err == nil, "decode background completion entry %s: %v", env.ID, err)
+		out = append(out, v)
+	}
+	return out
 }
 
 // completionChildGraph builds one child Session fixture whose single
@@ -107,26 +116,6 @@ func addRootSession(t *testing.T, store *graphStorage, sessionID string) {
 	}
 }
 
-// storedSignals reads every background_completion signal entry of one Session
-// straight from durable storage, in committed order.
-func storedSignals(t *testing.T, store *graphStorage, sessionID string) []signalEntry {
-	t.Helper()
-	store.mu.Lock()
-	defer store.mu.Unlock()
-	var out []signalEntry
-	for _, env := range store.entries[sessionID] {
-		if env.Kind != EntrySignal {
-			continue
-		}
-		v, err := decodeSignalEntry(env)
-		testassert.Require(t, err == nil, "decode signal entry %s: %v", env.ID, err)
-		if v.Signal == SignalBackgroundCompletion {
-			out = append(out, v)
-		}
-	}
-	return out
-}
-
 // storedEntryCount reads one Session's durable entry count.
 func storedEntryCount(store *graphStorage, sessionID string) int {
 	store.mu.Lock()
@@ -156,18 +145,18 @@ func waitMemberDone(t *testing.T, m *backgroundMember) {
 	}
 }
 
-// runtimeInputText returns the text of one Session's runtime-origin input
-// entry, read from the validated graph.
-func runtimeInputText(t *testing.T, store *graphStorage, sessionID string) string {
+// deliveredCompletionText returns the content of the Session's latest
+// background completion entry, read from the validated graph.
+func deliveredCompletionText(t *testing.T, store *graphStorage, sessionID string) string {
 	t.Helper()
 	graph, err := validateFixture(t, store, sessionID)
 	testassert.NoError(t, err)
-	for _, entry := range graph.Entries {
-		if entry.Input != nil && entry.Input.Origin == InputOriginRuntime {
-			return entry.Input.Content[0].Text
+	for i := len(graph.Entries) - 1; i >= 0; i-- {
+		if graph.Entries[i].BackgroundCompletion != nil {
+			return graph.Entries[i].BackgroundCompletion.Content
 		}
 	}
-	t.Fatalf("session %q carries no runtime-origin input entry", sessionID)
+	t.Fatalf("session %q carries no background completion entry", sessionID)
 	return ""
 }
 
@@ -191,58 +180,28 @@ func archiveDuringPrepare(store *graphStorage, call int, result PreparedExecutio
 	}
 }
 
-// TestDeliverBackgroundCompletionModes proves the delivery priority: a
-// not-receivable parent takes the durable signal entry regardless of
-// activity, a receivable active parent steers, a receivable idle parent
-// admits under the completion identity, and a semantic refusal of that
-// admission becomes the same operationless signal instead of an error. It also
-// covers a report-free settlement, a stop waiting on the member, and a signal
-// write that fails without a fallback write.
+// TestDeliverBackgroundCompletionModes proves the delivery path: an idle
+// Session admits one background_completion Operation owning its completion
+// entry, whose preparation receives the Session's latest Operation-owned input
+// entry as its turn; a working Session buffers the completion after an earlier
+// steering input and admits it only after that input's Operation; and a
+// refused admission commits nothing and releases the member.
 func TestDeliverBackgroundCompletionModes(t *testing.T) {
-	t.Run("closed during harness cancellation with a settling run", func(t *testing.T) {
+	t.Run("idle admits one completion Operation owning its entry before the first request", func(t *testing.T) {
 		store := emptyStore(t)
 		script := newModelScript()
-		script.gate = make(chan struct{})
-		h, cancel := newCancelableHarness(t, store, modelPrepared(script.model), nil)
-		defer cancel()
-		session := createSession(t, h)
-		c := leaseCoordinator(t, h, session)
-		member, err := admitLocked(h, c, memberSession, completionChildID)
-		testassert.NoError(t, err)
-		{
-			_, err := submitText(t, h, session, "op-1", MessageModeRegular, "hello")
-			testassert.NoError(t, err)
+		var (
+			kinds    []RequestKind
+			turns    []EntryRef
+			contents [][]model.ContentPart
+		)
+		prepare := func(_ context.Context, req PreparationRequest) (PreparedExecution, error) {
+			kinds = append(kinds, req.RequestKind)
+			turns = append(turns, req.TurnEntry)
+			contents = append(contents, req.Content)
+			return modelPrepared(script.model), nil
 		}
-		<-script.arrived // the run is parked at its model boundary
-		cancel()         // harness loss while the run still settles
-
-		{
-			err := h.DeliverBackgroundCompletion(context.Background(), session, member.completionID, "lost work")
-			testassert.NoError(t, err)
-		}
-		signals := storedSignals(t, store, session)
-		testassert.Equal(t, len(signals), 1)
-		sig := signals[0]
-		testassert.Require(t, sig.OperationID == "" && sig.RelatedMember != nil && sig.RelatedMember.Kind == "session" && sig.RelatedMember.ID == completionChildID && sig.Content == "lost work", "committed signal = %+v, want the operationless child-member completion", sig)
-		waitMemberDone(t, member)
-
-		script.releaseGate() // let the parked run converge
-		c.mu.Lock()
-		run := c.run
-		c.mu.Unlock()
-		if run != nil {
-			select {
-			case <-run.done:
-			case <-time.After(2 * time.Second):
-				t.Fatalf("the settling run did not converge")
-			}
-		}
-	})
-
-	t.Run("idle admits under the completion identity without a signal entry", func(t *testing.T) {
-		store := emptyStore(t)
-		script := newModelScript()
-		h, cancel := newCancelableHarness(t, store, modelPrepared(script.model), nil)
+		h, cancel := newCancelableHarness(t, store, PreparedExecution{}, prepare)
 		defer cancel()
 		session := createSession(t, h)
 		watch := watchSettlements(store)
@@ -251,7 +210,7 @@ func TestDeliverBackgroundCompletionModes(t *testing.T) {
 		testassert.NoError(t, err)
 
 		{
-			err := h.DeliverBackgroundCompletion(context.Background(), session, member.completionID, "background answer")
+			err := h.DeliverBackgroundCompletion(context.Background(), session, member.completionID, BackgroundCompletion{ID: completionChildID, Label: "child", Content: "background answer"})
 			testassert.NoError(t, err)
 		}
 		waitMemberDone(t, member)
@@ -260,22 +219,78 @@ func TestDeliverBackgroundCompletionModes(t *testing.T) {
 		{
 			rec := settledOperation(t, store, session, member.completionID)
 			testassert.Equal(t, rec.State.Status, OperationSuccess)
+			testassert.Equal(t, rec.Admission.RequestKind, RequestKindBackgroundCompletion)
 		}
 		{
-			signals := storedSignals(t, store, session)
-			testassert.Equal(t, len(signals), 0)
+			completions := storedCompletions(t, store, session)
+			testassert.Require(t, len(completions) == 1, "committed completions = %+v, want one", completions)
+			got := completions[0]
+			testassert.Require(t, got.OperationID == member.completionID && got.ID == completionChildID && got.Label == "child" && got.Content == "background answer", "committed completion = %+v, want the member's owned entry", got)
 		}
 		{
-			got := runtimeInputText(t, store, session)
-			testassert.Equal(t, got, "background answer")
+			testassert.Require(t, len(kinds) == 1 && kinds[0] == RequestKindBackgroundCompletion, "preparation kinds = %v, want one background completion", kinds)
+			testassert.Require(t, turns[0] == (EntryRef{}), "fresh Session turn entry = %+v, want the zero entry", turns[0])
+			testassert.Require(t, contents[0] == nil, "completion preparation content = %+v, want none", contents[0])
+		}
+		{
+			texts := strings.Join(script.lastTexts(), "|")
+			want := backgroundCompletionText(BackgroundCompletion{ID: completionChildID, Label: "child", Content: "background answer"})
+			testassert.Require(t, strings.Contains(texts, want), "first request = %q, want the completion block %q", texts, want)
 		}
 	})
 
-	t.Run("steering delivers through the completion identity at the boundary", func(t *testing.T) {
+	t.Run("idle preparation receives the latest Operation-owned input as its turn", func(t *testing.T) {
 		store := emptyStore(t)
 		script := newModelScript()
+		var turns []EntryRef
+		prepare := func(_ context.Context, req PreparationRequest) (PreparedExecution, error) {
+			if req.RequestKind == RequestKindBackgroundCompletion {
+				turns = append(turns, req.TurnEntry)
+			}
+			return modelPrepared(script.model), nil
+		}
+		h, cancel := newCancelableHarness(t, store, PreparedExecution{}, prepare)
+		defer cancel()
+		session := createSession(t, h)
+		watch := watchSettlements(store)
+		{
+			_, err := submitText(t, h, session, "op-1", MessageModeRegular, "hello")
+			testassert.NoError(t, err)
+		}
+		watch.next() // op-1 settles
+		c := leaseCoordinator(t, h, session)
+		member, err := admitLocked(h, c, memberSession, completionChildID)
+		testassert.NoError(t, err)
+		{
+			err := h.DeliverBackgroundCompletion(context.Background(), session, member.completionID, BackgroundCompletion{ID: completionChildID, Label: "child", Content: "answer"})
+			testassert.NoError(t, err)
+		}
+		waitMemberDone(t, member)
+		watch.next()
+
+		graph, err := validateFixture(t, store, session)
+		testassert.NoError(t, err)
+		var turn EntryRef
+		for _, entry := range graph.Entries {
+			if entry.Input != nil && entry.Envelope.OperationID == "op-1" {
+				turn = EntryRef{SessionID: session, EntryID: entry.Envelope.ID}
+			}
+		}
+		testassert.Require(t, len(turns) == 1 && turns[0] == turn, "completion turn entry = %+v, want the latest owned input %+v", turns, turn)
+	})
+
+	t.Run("working steers after an earlier input, then the input's Operation, then the completion's", func(t *testing.T) {
+		store := emptyStore(t)
+		script := newModelScript(turn(testToolCall("call-1")))
 		script.gate = make(chan struct{})
-		h, cancel := newCancelableHarness(t, store, modelPrepared(script.model), nil)
+		var contents [][]model.ContentPart
+		prepare := func(_ context.Context, req PreparationRequest) (PreparedExecution, error) {
+			if req.RequestKind == RequestKindBackgroundCompletion {
+				contents = append(contents, req.Content)
+			}
+			return modelPrepared(script.model), nil
+		}
+		h, cancel := newCancelableHarness(t, store, PreparedExecution{}, prepare)
 		defer cancel()
 		session := createSession(t, h)
 		watch := watchSettlements(store)
@@ -286,179 +301,106 @@ func TestDeliverBackgroundCompletionModes(t *testing.T) {
 			_, err := submitText(t, h, session, "op-1", MessageModeRegular, "hello")
 			testassert.NoError(t, err)
 		}
-		<-script.arrived // the operation is parked at its model boundary
-
+		<-script.arrived // op-1 is parked at its first model boundary
 		{
-			err := h.DeliverBackgroundCompletion(context.Background(), session, member.completionID, "steered completion")
+			_, err := submitText(t, h, session, "op-2", MessageModeRegular, "steered input")
+			testassert.NoError(t, err)
+		}
+		{
+			err := h.DeliverBackgroundCompletion(context.Background(), session, member.completionID, BackgroundCompletion{ID: completionChildID, Label: "child", Content: "steered completion"})
 			testassert.NoError(t, err)
 		}
 		waitMemberDone(t, member)
+		// The waiting completion shows in the pending read under its own
+		// Operation identity, with the runtime origin and the model block.
 		{
-			n := storedEntryCount(store, session)
-			testassert.Equal(t, n, 1)
+			view, err := h.ReadSessionView(context.Background(), session)
+			testassert.NoError(t, err)
+			var pending *PendingInput
+			for i := range view.Steering {
+				if view.Steering[i].OperationID == member.completionID {
+					pending = &view.Steering[i]
+				}
+			}
+			want := backgroundCompletionText(BackgroundCompletion{ID: completionChildID, Label: "child", Content: "steered completion"})
+			testassert.Require(t, pending != nil && pending.Origin == InputOriginRuntime && len(pending.Content) == 1 && pending.Content[0].Text == want, "pending read = %+v, want the completion block under %q", view.Steering, member.completionID)
 		}
 
 		script.releaseGate()
-		<-script.arrived // the completion identity's own Operation carries the steered completion
-		{
-			texts := strings.Join(script.lastTexts(), "|")
-			testassert.Require(t, strings.Contains(texts, "steered completion"), "continuation projection = %q, want the steered completion", texts)
-		}
-		watch.next()
-		{
-			rec := settledOperation(t, store, session, "op-1")
-			testassert.Equal(t, rec.State.Status, OperationSuccess)
-		}
-		// The delivered completion runs as its own successor Operation: wait
-		// for its terminal commit and Session quiet before raw graph reads.
-		awaitOperationTerminal(t, store, session, member.completionID, OperationSuccess)
+		watch.next() // op-1 settles at the steering boundary
+		watch.next() // op-2 settles
+		watch.next() // the completion settles
 		awaitHarnessQuiet(t, h, session)
+
+		// The buffered completion's preparation receives no content, exactly
+		// as an idle completion's does.
+		testassert.Require(t, len(contents) == 1 && contents[0] == nil, "buffered completion preparation content = %+v, want none", contents)
+
+		graph, err := validateFixture(t, store, session)
+		testassert.NoError(t, err)
+		var inputSeq, completionSeq int64
+		for _, entry := range graph.Entries {
+			if entry.Input != nil && entry.Envelope.OperationID == "op-2" {
+				inputSeq = entry.Envelope.Sequence
+			}
+			if entry.BackgroundCompletion != nil {
+				completionSeq = entry.Envelope.Sequence
+			}
+		}
+		testassert.Require(t, inputSeq > 0 && completionSeq > inputSeq, "input sequence %d, completion sequence %d: want the earlier input before the completion", inputSeq, completionSeq)
 		{
-			got := entryTexts(t, store, session)
-			testassert.Require(t, reflect.DeepEqual(got, []string{"hello", "steered completion"}), "committed inputs = %q, want the steered completion after the first input", got)
+			op2, ok := graph.Operation("op-2")
+			testassert.Require(t, ok && op2.State.SettledAt != nil, "op-2 = %+v, want a settled Operation", op2.State)
+			completion, ok := graph.Operation(member.completionID)
+			testassert.Require(t, ok && !completion.Admission.AdmittedAt.Before(*op2.State.SettledAt), "completion admitted before the earlier input's Operation settled")
 		}
 		{
-			got := runtimeInputText(t, store, session)
-			testassert.Equal(t, got, "steered completion")
+			testassert.Require(t, len(script.seen()) == 3, "model requests = %d, want one per Operation", len(script.seen()))
 		}
 	})
 
-	t.Run("steering admits under the completion identity when the operation settles first", func(t *testing.T) {
-		store := emptyStore(t)
-		script := newModelScript(payloadlessTurn())
-		script.gate = make(chan struct{})
-		h, cancel := newCancelableHarness(t, store, modelPrepared(script.model), nil)
-		defer cancel()
-		session := createSession(t, h)
-		watch := watchSettlements(store)
-		c := leaseCoordinator(t, h, session)
-		member, err := admitLocked(h, c, memberSession, completionChildID)
-		testassert.NoError(t, err)
-		{
-			_, err := submitText(t, h, session, "op-1", MessageModeRegular, "hello")
-			testassert.NoError(t, err)
+	t.Run("refused admission commits nothing and releases the member", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			prepare func(context.Context, PreparationRequest) (PreparedExecution, error)
+			archive bool
+		}{
+			{
+				name:    "archived during preparation",
+				archive: true,
+			},
+			{
+				name: "preparation refusal",
+				prepare: func(context.Context, PreparationRequest) (PreparedExecution, error) {
+					return PreparedExecution{}, fmt.Errorf("no model configured: %w", ErrInvalid)
+				},
+			},
 		}
-		<-script.arrived
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				store := emptyStore(t)
+				script := newModelScript()
+				prepare := tc.prepare
+				if tc.archive {
+					prepare = archiveDuringPrepare(store, 1, modelPrepared(script.model))
+				}
+				h, cancel := newCancelableHarness(t, store, PreparedExecution{}, prepare)
+				defer cancel()
+				session := createSession(t, h)
+				c := leaseCoordinator(t, h, session)
+				member, err := admitLocked(h, c, memberSession, completionChildID)
+				testassert.NoError(t, err)
 
-		{
-			err := h.DeliverBackgroundCompletion(context.Background(), session, member.completionID, "queued completion")
-			testassert.NoError(t, err)
+				_ = h.DeliverBackgroundCompletion(context.Background(), session, member.completionID, BackgroundCompletion{ID: completionChildID, Label: "child", Content: "refused report"})
+				waitMemberDone(t, member)
+				testassert.Require(t, storedEntryCount(store, session) == 0, "the refused completion committed %d entries", storedEntryCount(store, session))
+				testassert.Require(t, !storedOperationExists(store, session, member.completionID), "the refused completion admitted an Operation")
+				c.mu.Lock()
+				live := liveBackground(c)
+				c.mu.Unlock()
+				testassert.Require(t, !live, "the refused completion left its member live")
+			})
 		}
-		waitMemberDone(t, member)
-		script.releaseGate() // op-1 settles failure; the preserved steering drains through admission
-		watch.next()         // op-1's settlement
-		watch.next()         // the drain-admitted completion's settlement
-
-		{
-			rec := settledOperation(t, store, session, member.completionID)
-			testassert.Equal(t, rec.State.Status, OperationSuccess)
-		}
-		{
-			got := runtimeInputText(t, store, session)
-			testassert.Equal(t, got, "queued completion")
-		}
-	})
-
-	t.Run("idle refusal becomes the operationless signal and releases the member", func(t *testing.T) {
-		store := emptyStore(t)
-		script := newModelScript()
-		h, cancel := newCancelableHarness(t, store, PreparedExecution{}, archiveDuringPrepare(store, 1, modelPrepared(script.model)))
-		defer cancel()
-		session := createSession(t, h)
-		c := leaseCoordinator(t, h, session)
-		member, err := admitLocked(h, c, memberSession, completionChildID)
-		testassert.NoError(t, err)
-
-		{
-			err := h.DeliverBackgroundCompletion(context.Background(), session, member.completionID, "refused report")
-			testassert.NoError(t, err) // the refusal is delivered as the signal, not returned as a failure
-		}
-		waitMemberDone(t, member)
-		signals := storedSignals(t, store, session)
-		testassert.Require(t, len(signals) == 1 && signals[0].RelatedMember != nil && signals[0].RelatedMember.Kind == "session" && signals[0].RelatedMember.ID == completionChildID && signals[0].Content == "refused report", "committed signal = %+v, want the refused completion's operationless record", signals)
-		testassert.Require(t, storedEntryCount(store, session) == 1, "the refused delivery committed %d entries, want only the signal", storedEntryCount(store, session))
-		testassert.Require(t, !storedOperationExists(store, session, member.completionID), "the refused completion admitted an Operation")
-		c.mu.Lock()
-		live, lifecycle := liveBackground(c), c.graph.Session.State.Lifecycle
-		c.mu.Unlock()
-		testassert.Require(t, !live, "the refused completion left its member live")
-		// The archived record proves the delivery reached the admission
-		// decision instead of taking the not-receivable closed path.
-		testassert.Equal(t, lifecycle, LifecycleArchived)
-	})
-
-	t.Run("preparation refusal becomes the operationless signal and releases the member", func(t *testing.T) {
-		store := emptyStore(t)
-		h, cancel := newCancelableHarness(t, store, PreparedExecution{}, func(context.Context, PreparationRequest) (PreparedExecution, error) {
-			return PreparedExecution{}, fmt.Errorf("no model configured: %w", ErrInvalid) // the production preparation refusal
-		})
-		defer cancel()
-		session := createSession(t, h)
-		c := leaseCoordinator(t, h, session)
-		member, err := admitLocked(h, c, memberSession, completionChildID)
-		testassert.NoError(t, err)
-
-		{
-			err := h.DeliverBackgroundCompletion(context.Background(), session, member.completionID, "refused report")
-			testassert.NoError(t, err) // the prepublication refusal is delivered as the signal, not returned as a failure
-		}
-		waitMemberDone(t, member)
-		signals := storedSignals(t, store, session)
-		testassert.Require(t, len(signals) == 1 && signals[0].RelatedMember != nil && signals[0].RelatedMember.Kind == "session" && signals[0].RelatedMember.ID == completionChildID && signals[0].Content == "refused report", "committed signal = %+v, want the refused completion's operationless record", signals)
-		testassert.Require(t, storedEntryCount(store, session) == 1, "the refused delivery committed %d entries, want only the signal", storedEntryCount(store, session))
-		testassert.Require(t, !storedOperationExists(store, session, member.completionID), "the refused completion admitted an Operation")
-		testassert.Require(t, storedSignals(t, store, session)[0].OperationID == "", "the preparation refusal committed an Operation-bound signal")
-		c.mu.Lock()
-		live := liveBackground(c)
-		c.mu.Unlock()
-		testassert.Require(t, !live, "the refused completion left its member live")
-	})
-
-	t.Run("untyped preparation refusal becomes the signal and is not latched", func(t *testing.T) {
-		store := emptyStore(t)
-		h, cancel := newCancelableHarness(t, store, PreparedExecution{}, func(context.Context, PreparationRequest) (PreparedExecution, error) {
-			return PreparedExecution{}, errors.New("preparation broke") // ordinary, untyped producer failure before publication
-		})
-		defer cancel()
-		session := createSession(t, h)
-		c := leaseCoordinator(t, h, session)
-		member, err := admitLocked(h, c, memberSession, completionChildID)
-		testassert.NoError(t, err)
-
-		{
-			err := h.DeliverBackgroundCompletion(context.Background(), session, member.completionID, "refused report")
-			testassert.NoError(t, err)
-		}
-		waitMemberDone(t, member)
-		signals := storedSignals(t, store, session)
-		testassert.Require(t, len(signals) == 1 && signals[0].RelatedMember != nil && signals[0].RelatedMember.Kind == "session" && signals[0].RelatedMember.ID == completionChildID && signals[0].Content == "refused report", "committed signal = %+v, want the untyped refusal's operationless record", signals)
-		testassert.Require(t, !storedOperationExists(store, session, member.completionID), "the refused completion admitted an Operation")
-		h.mu.Lock()
-		latched := h.storageFailure
-		h.mu.Unlock()
-		testassert.Require(t, latched == nil, "known non-admission latched %v, want nothing", latched)
-	})
-
-	t.Run("preparation storage failure propagates and latches without a signal", func(t *testing.T) {
-		store := emptyStore(t)
-		h, cancel := newCancelableHarness(t, store, PreparedExecution{}, func(context.Context, PreparationRequest) (PreparedExecution, error) {
-			return PreparedExecution{}, fmt.Errorf("%w: injected preparation storage failure", ErrStorage)
-		})
-		defer cancel()
-		session := createSession(t, h)
-		c := leaseCoordinator(t, h, session)
-		member, err := admitLocked(h, c, memberSession, completionChildID)
-		testassert.NoError(t, err)
-
-		err = h.DeliverBackgroundCompletion(context.Background(), session, member.completionID, "refused report")
-		testassert.Require(t, errors.Is(err, ErrStorage) && strings.Contains(err.Error(), "injected preparation storage failure"), "delivery = %v, want the preparation storage class", err)
-		waitMemberDone(t, member)
-		testassert.Require(t, len(storedSignals(t, store, session)) == 0, "a preparation storage failure committed a signal")
-		testassert.Require(t, storedEntryCount(store, session) == 0, "the preparation storage failure committed %d entries", storedEntryCount(store, session))
-		h.mu.Lock()
-		latched := h.storageFailure
-		h.mu.Unlock()
-		testassert.Require(t, errors.Is(latched, ErrStorage), "latched failure = %v, want the preparation storage class", latched)
 	})
 
 	t.Run("a report-free child settles its member without a parent entry", func(t *testing.T) {
@@ -476,7 +418,7 @@ func TestDeliverBackgroundCompletionModes(t *testing.T) {
 		h.childCompletionSettled(cC, "")
 		waitMemberDone(t, member)
 		testassert.Require(t, storedEntryCount(store, completionParentID) == 0, "the report-free child delivered %d parent entries", storedEntryCount(store, completionParentID))
-		testassert.Require(t, len(storedSignals(t, store, completionParentID)) == 0, "the report-free child committed a signal")
+		testassert.Require(t, len(storedCompletions(t, store, completionParentID)) == 0, "the report-free child committed a completion")
 		cC.mu.Lock()
 		pending := cC.pendingCompletion
 		cC.mu.Unlock()
@@ -503,7 +445,7 @@ func TestDeliverBackgroundCompletionModes(t *testing.T) {
 		awaitStopInterval(t, c, stopDone) // the stop waits on the live member
 
 		{
-			err := h.DeliverBackgroundCompletion(context.Background(), session, member.completionID, "report during the stop")
+			err := h.DeliverBackgroundCompletion(context.Background(), session, member.completionID, BackgroundCompletion{ID: completionChildID, Label: "child", Content: "report during the stop"})
 			testassert.NoError(t, err)
 		}
 		waitMemberDone(t, member)
@@ -513,59 +455,30 @@ func TestDeliverBackgroundCompletionModes(t *testing.T) {
 		}
 		watch.next() // the admitted report's own Operation settles
 		{
-			got := runtimeInputText(t, store, session)
+			got := deliveredCompletionText(t, store, session)
 			testassert.Equal(t, got, "report during the stop")
 		}
-		testassert.Require(t, len(storedSignals(t, store, session)) == 0, "the receivable parent recorded a signal instead of the input")
-	})
-
-	t.Run("refusal signal storage failure is latched with no fallback write", func(t *testing.T) {
-		store := emptyStore(t)
-		script := newModelScript()
-		h, cancel := newCancelableHarness(t, store, PreparedExecution{}, archiveDuringPrepare(store, 1, modelPrepared(script.model)))
-		defer cancel()
-		session := createSession(t, h)
-		c := leaseCoordinator(t, h, session)
-		member, err := admitLocked(h, c, memberSession, completionChildID)
-		testassert.NoError(t, err)
-		store.entryHook = func(draft EntryDraft) error {
-			if draft.Kind == EntrySignal {
-				return fmt.Errorf("%w: injected signal failure", ErrStorage)
-			}
-			return nil
-		}
-
-		err = h.DeliverBackgroundCompletion(context.Background(), session, member.completionID, "refused report")
-		store.entryHook = nil
-		testassert.Require(t, errors.Is(err, ErrStorage), "delivery = %v, want the failed signal write's storage class", err)
-		waitMemberDone(t, member)
-		testassert.Require(t, storedEntryCount(store, session) == 0, "the failed signal write left %d entries", storedEntryCount(store, session))
-		h.mu.Lock()
-		latched := h.storageFailure != nil
-		h.mu.Unlock()
-		testassert.Require(t, latched, "the failed signal write was not retained")
-		c.mu.Lock()
-		live := liveBackground(c)
-		c.mu.Unlock()
-		testassert.Require(t, !live, "the failed signal write left its member live")
 	})
 }
 
-// TestDeliverBackgroundCompletionEmptyContentRejected proves empty completion
-// content is rejected before any obligation is claimed.
-func TestDeliverBackgroundCompletionEmptyContentRejected(t *testing.T) {
-	h := newTestHarness(t, freshSessionStore(t), nil)
+// TestDeliverBackgroundCompletionEmptyIDDropped proves an empty completion
+// identity fails the entry codec after the member is claimed: the completion
+// is dropped, nothing is committed, and the member finishes.
+func TestDeliverBackgroundCompletionEmptyIDDropped(t *testing.T) {
+	store := freshSessionStore(t)
+	h := newTestHarness(t, store, func(context.Context, PreparationRequest) (PreparedExecution, error) {
+		return validPrepared(), nil
+	})
 	c := leaseCoordinator(t, h, testSessionID)
 	member, err := admitLocked(h, c, memberSession, completionChildID)
 	testassert.NoError(t, err)
 	{
-		err := h.DeliverBackgroundCompletion(context.Background(), testSessionID, member.completionID, "")
-		testassert.Require(t, errors.Is(err, ErrInvalid), "empty content = %v, want ErrInvalid", err)
+		err := h.DeliverBackgroundCompletion(context.Background(), testSessionID, member.completionID, BackgroundCompletion{Label: "child", Content: "content"})
+		testassert.Require(t, errors.Is(err, ErrInvalid), "empty completion id = %v, want ErrInvalid", err)
 	}
-	c.mu.Lock()
-	claimed := member.claimed
-	c.mu.Unlock()
-	testassert.Require(t, !claimed, "the rejected delivery claimed the member")
+	waitMemberDone(t, member)
+	testassert.Require(t, storedEntryCount(store, testSessionID) == 0, "the dropped completion committed %d entries", storedEntryCount(store, testSessionID))
+	testassert.Require(t, !storedOperationExists(store, testSessionID, member.completionID), "the dropped completion admitted an Operation")
 }
 
 // TestDeliverBackgroundCompletionSecondDeliveryIsNoOp proves the first-writer
@@ -584,7 +497,7 @@ func TestDeliverBackgroundCompletionSecondDeliveryIsNoOp(t *testing.T) {
 	testassert.NoError(t, err)
 
 	{
-		err := h.DeliverBackgroundCompletion(context.Background(), session, member.completionID, "first")
+		err := h.DeliverBackgroundCompletion(context.Background(), session, member.completionID, BackgroundCompletion{ID: completionChildID, Label: "child", Content: "first"})
 		testassert.NoError(t, err)
 	}
 	waitMemberDone(t, member)
@@ -597,7 +510,7 @@ func TestDeliverBackgroundCompletionSecondDeliveryIsNoOp(t *testing.T) {
 	beforeEntries, beforeRegs := storedSessionState(store, session)
 
 	{
-		err := h.DeliverBackgroundCompletion(context.Background(), session, member.completionID, "second")
+		err := h.DeliverBackgroundCompletion(context.Background(), session, member.completionID, BackgroundCompletion{ID: completionChildID, Label: "child", Content: "second"})
 		testassert.NoError(t, err)
 	}
 
@@ -608,18 +521,18 @@ func TestDeliverBackgroundCompletionSecondDeliveryIsNoOp(t *testing.T) {
 		testassert.Equal(t, calls, 1)
 	}
 	{
-		signals := storedSignals(t, store, session)
-		testassert.Require(t, len(signals) == 0, "the duplicate committed signal entries %+v, want no parent signal", signals)
+		completions := storedCompletions(t, store, session)
+		testassert.Require(t, len(completions) == 1 && completions[0].Content == "first", "committed completions = %+v, want the one first delivery", completions)
 	}
 
 	{
 		got := entryTexts(t, store, session)
-		testassert.Require(t, reflect.DeepEqual(got, []string{"first"}), "committed inputs = %q, want exactly the first delivery", got)
+		testassert.Require(t, len(got) == 0, "committed inputs = %q, want no input entry", got)
 	}
 	testassert.Require(t, storedOperationExists(store, session, member.completionID), "the completion identity was not admitted")
 
-	// A refused completion follows the same first-writer rule: its signal is
-	// the one durable record, and a duplicate delivery changes nothing.
+	// A refused completion follows the same first-writer rule: nothing is
+	// recorded, and a duplicate delivery changes nothing.
 	t.Run("refused completion duplicate is a no-op", func(t *testing.T) {
 		store := emptyStore(t)
 		script := newModelScript()
@@ -631,19 +544,17 @@ func TestDeliverBackgroundCompletionSecondDeliveryIsNoOp(t *testing.T) {
 		testassert.NoError(t, err)
 
 		{
-			err := h.DeliverBackgroundCompletion(context.Background(), session, member.completionID, "refused")
-			testassert.NoError(t, err)
+			_ = h.DeliverBackgroundCompletion(context.Background(), session, member.completionID, BackgroundCompletion{ID: completionChildID, Label: "child", Content: "refused"})
 		}
 		waitMemberDone(t, member)
 		beforeEntries, beforeRegs := storedSessionState(store, session)
 		{
-			err := h.DeliverBackgroundCompletion(context.Background(), session, member.completionID, "second")
+			err := h.DeliverBackgroundCompletion(context.Background(), session, member.completionID, BackgroundCompletion{ID: completionChildID, Label: "child", Content: "second"})
 			testassert.NoError(t, err)
 		}
 		afterEntries, afterRegs := storedSessionState(store, session)
 		testassert.Require(t, reflect.DeepEqual(beforeEntries, afterEntries) && reflect.DeepEqual(beforeRegs, afterRegs), "the duplicate delivery changed the durable registers or entries")
-		signals := storedSignals(t, store, session)
-		testassert.Require(t, len(signals) == 1 && signals[0].Content == "refused", "committed signals = %+v, want the one first-writer record", signals)
+		testassert.Require(t, len(storedCompletions(t, store, session)) == 0, "the refused completion committed a record")
 	})
 }
 
@@ -664,7 +575,7 @@ func TestDeliverBackgroundCompletionCorruptParent(t *testing.T) {
 	h.mu.Unlock()
 
 	for _, member := range []*backgroundMember{childMember, jobMember} {
-		err := h.DeliverBackgroundCompletion(context.Background(), testSessionID, member.completionID, "x")
+		err := h.DeliverBackgroundCompletion(context.Background(), testSessionID, member.completionID, BackgroundCompletion{ID: member.id, Label: "member", Content: "x"})
 		var corrupt *CorruptionError
 		testassert.Require(t, errors.As(err, &corrupt), "%s delivery = %v, want a corruption error", member.kind, err)
 	}
@@ -674,7 +585,7 @@ func TestDeliverBackgroundCompletionCorruptParent(t *testing.T) {
 	waitMemberDone(t, jobMember)
 
 	{
-		err := h.DeliverBackgroundCompletion(context.Background(), testSessionID, childMember.completionID, "x")
+		err := h.DeliverBackgroundCompletion(context.Background(), testSessionID, childMember.completionID, BackgroundCompletion{ID: childMember.id, Label: "member", Content: "x"})
 		testassert.NoError(t, err)
 	}
 }
@@ -710,7 +621,7 @@ func TestDeliverBackgroundCompletionIdleRaceReRoutesToSteering(t *testing.T) {
 
 	delivered := make(chan error, 1)
 	go func() {
-		delivered <- h.DeliverBackgroundCompletion(context.Background(), session, member.completionID, "raced")
+		delivered <- h.DeliverBackgroundCompletion(context.Background(), session, member.completionID, BackgroundCompletion{ID: completionChildID, Label: "child", Content: "raced"})
 	}()
 	close(stub.gate) // the submission publishes, installs its run, releases the reservation
 	{
@@ -755,41 +666,12 @@ func TestDeliverBackgroundCompletionIdleRaceReRoutesToSteering(t *testing.T) {
 	awaitHarnessQuiet(t, h, session)
 	{
 		got := entryTexts(t, store, session)
-		testassert.Require(t, reflect.DeepEqual(got, []string{"hello", "raced"}), "committed inputs = %q, want the rerouted completion as steering", got)
+		testassert.Require(t, reflect.DeepEqual(got, []string{"hello"}), "committed inputs = %q, want only the original message", got)
 	}
 	{
-		owner, origin := steeringInputOwner(t, store, session, "raced")
-		testassert.Require(t, owner == member.completionID && origin == InputOriginRuntime, "raced input owner/origin = %q/%v, want %q/%v", owner, origin, member.completionID, InputOriginRuntime)
+		completions := storedCompletions(t, store, session)
+		testassert.Require(t, len(completions) == 1 && completions[0].OperationID == member.completionID && completions[0].Content == "raced", "committed completions = %+v, want the rerouted completion as steering", completions)
 	}
-	waitMemberDone(t, member)
-}
-
-// TestDeliverBackgroundCompletionReserveFailureTakesClosedPath proves the
-// reservation-failure fallback: with the Session's admission reservation held
-// and the harness context canceled, the idle-delivery path's reserve call
-// fails and the completion takes the durable closed path. The public dispatch
-// and the re-evaluation modes stay covered by the delivery-mode tests.
-func TestDeliverBackgroundCompletionReserveFailureTakesClosedPath(t *testing.T) {
-	store := emptyStore(t)
-	h, cancel := newCancelableHarness(t, store, PreparedExecution{}, nil)
-	defer cancel()
-	session := createSession(t, h)
-	c := leaseCoordinator(t, h, session)
-	member, err := admitLocked(h, c, memberSession, completionChildID)
-	testassert.NoError(t, err)
-
-	release, err := h.reserve(context.Background(), c) // the test holds the admission reservation
-	testassert.NoError(t, err)
-	defer release()
-	cancel() // the idle delivery's reserve call fails against the dead context
-
-	{
-		err := h.deliverIdleCompletion(c, completionItem(member, admissionContent("closed on failure")))
-		testassert.NoError(t, err)
-	}
-	signals := storedSignals(t, store, session)
-	testassert.Require(t, len(signals) == 1 && signals[0].Content == "closed on failure", "durable signals = %+v, want the closed-path record", signals)
-	h.finishBackgroundMember(c, member)
 	waitMemberDone(t, member)
 }
 
@@ -829,7 +711,7 @@ func TestDeliverBackgroundCompletionAdmissionFailuresFinal(t *testing.T) {
 			testassert.NoError(t, err)
 
 			store.txHook = func(string) error { return tc.err } // the delivery's admission transaction fails once
-			err = h.DeliverBackgroundCompletion(context.Background(), testSessionID, member.completionID, "content")
+			err = h.DeliverBackgroundCompletion(context.Background(), testSessionID, member.completionID, BackgroundCompletion{ID: completionChildID, Label: "child", Content: "content"})
 			store.txHook = nil
 			tc.wantErr(t, err)
 
@@ -840,24 +722,24 @@ func TestDeliverBackgroundCompletionAdmissionFailuresFinal(t *testing.T) {
 				testassert.Equal(t, n, 0)
 			}
 			{
-				signals := storedSignals(t, store, testSessionID)
-				testassert.Require(t, len(signals) == 0, "a fallback signal write committed %+v, want none", signals)
+				completions := storedCompletions(t, store, testSessionID)
+				testassert.Require(t, len(completions) == 0, "a fallback write committed %+v, want none", completions)
 			}
 			h.mu.Lock()
 			latched := h.storageFailure != nil
 			h.mu.Unlock()
 			testassert.Equal(t, latched, tc.wantLatched)
 			{
-				err := h.DeliverBackgroundCompletion(context.Background(), testSessionID, member.completionID, "content")
+				err := h.DeliverBackgroundCompletion(context.Background(), testSessionID, member.completionID, BackgroundCompletion{ID: completionChildID, Label: "child", Content: "content"})
 				testassert.NoError(t, err)
 			}
 		})
 	}
 }
 
-// TestClosedDeliveryCommitsBeforeDoneCloses proves the ordering contract: the
-// member's done channel closes only after the closed record committed.
-func TestClosedDeliveryCommitsBeforeDoneCloses(t *testing.T) {
+// TestCompletionEntryCommitsBeforeMemberFinish proves the ordering contract:
+// the member's done channel closes only after the completion entry committed.
+func TestCompletionEntryCommitsBeforeMemberFinish(t *testing.T) {
 	store := emptyStore(t)
 	script := newModelScript()
 	h, cancel := newCancelableHarness(t, store, modelPrepared(script.model), nil)
@@ -866,12 +748,11 @@ func TestClosedDeliveryCommitsBeforeDoneCloses(t *testing.T) {
 	c := leaseCoordinator(t, h, session)
 	member, err := admitLocked(h, c, memberJob, jobFixtureID)
 	testassert.NoError(t, err)
-	closeBackgroundMode(c)
 
 	arrived := make(chan struct{}, 1)
 	gate := make(chan struct{})
 	store.entryHook = func(draft EntryDraft) error {
-		if draft.Kind == EntrySignal {
+		if draft.Kind == EntryBackgroundCompletion {
 			select {
 			case arrived <- struct{}{}:
 			default:
@@ -882,12 +763,12 @@ func TestClosedDeliveryCommitsBeforeDoneCloses(t *testing.T) {
 	}
 	delivered := make(chan error, 1)
 	go func() {
-		delivered <- h.DeliverBackgroundCompletion(context.Background(), session, member.completionID, "durable first")
+		delivered <- h.DeliverBackgroundCompletion(context.Background(), session, member.completionID, BackgroundCompletion{ID: jobFixtureID, Label: "job", Content: "durable first"})
 	}()
-	<-arrived // the closed transaction is parked inside storage, the coordinator mutex held
+	<-arrived // the admission transaction is parked inside storage, the coordinator mutex held
 	select {
 	case <-member.done:
-		t.Fatalf("the member finished before the closed record committed")
+		t.Fatalf("the member finished before the completion entry committed")
 	default:
 	}
 	close(gate)
@@ -896,30 +777,30 @@ func TestClosedDeliveryCommitsBeforeDoneCloses(t *testing.T) {
 		testassert.NoError(t, err)
 	}
 	waitMemberDone(t, member)
-	signals := storedSignals(t, store, session)
-	testassert.Require(t, len(signals) == 1 && signals[0].RelatedMember != nil && signals[0].RelatedMember.Kind == "job" && signals[0].RelatedMember.ID == jobFixtureID && signals[0].Content == "durable first", "committed signal = %+v, want the job-member completion", signals)
+	completions := storedCompletions(t, store, session)
+	testassert.Require(t, len(completions) == 1 && completions[0].OperationID == member.completionID && completions[0].ID == jobFixtureID && completions[0].Content == "durable first", "committed completion = %+v, want the job member's entry", completions)
 }
 
-// TestClosedDeliveryFailureRetainedBeforeMemberFinish proves the shutdown
-// ordering contract of a failed closed delivery: the storage failure is
+// TestFailedCompletionInsertRetainedBeforeMemberFinish proves the retention
+// ordering of a failed completion entry insert: the storage failure is
 // retained before the member finish can release a joiner. A controlled
 // observer barrier parks the producer after the member's done channel has
 // closed, and the public Wait must already return the original storage error
-// through that interval. Without retention before the finish the same
-// interval reports success.
-func TestClosedDeliveryFailureRetainedBeforeMemberFinish(t *testing.T) {
+// through that interval.
+func TestFailedCompletionInsertRetainedBeforeMemberFinish(t *testing.T) {
 	store := emptyStore(t)
-	h, cancel := newCancelableHarness(t, store, PreparedExecution{}, nil)
+	script := newModelScript()
+	h, cancel := newCancelableHarness(t, store, modelPrepared(script.model), nil)
 	defer cancel()
 	session := createSession(t, h)
 	c := leaseCoordinator(t, h, session)
 	member, err := admitLocked(h, c, memberJob, jobFixtureID)
 	testassert.NoError(t, err)
 
-	// The closed delivery's signal insert fails before any durable write with
-	// a storage-class error.
+	// The completion entry insert fails before any durable write with a
+	// storage-class error.
 	store.entryHook = func(draft EntryDraft) error {
-		if draft.Kind == EntrySignal {
+		if draft.Kind == EntryBackgroundCompletion {
 			return fmt.Errorf("%w: injected storage failure", ErrStorage)
 		}
 		return nil
@@ -945,10 +826,9 @@ func TestClosedDeliveryFailureRetainedBeforeMemberFinish(t *testing.T) {
 		<-gate
 	}
 
-	cancel() // the not-receivable parent selects the closed delivery path
 	produced := make(chan error, 1)
 	go func() {
-		produced <- h.DeliverBackgroundCompletion(context.Background(), session, member.completionID, "job done")
+		produced <- h.DeliverBackgroundCompletion(context.Background(), session, member.completionID, BackgroundCompletion{ID: jobFixtureID, Label: "job", Content: "job done"})
 	}()
 	<-parked
 	select {
@@ -956,6 +836,7 @@ func TestClosedDeliveryFailureRetainedBeforeMemberFinish(t *testing.T) {
 	default:
 		t.Fatalf("the member finish invalidation fired before done closed")
 	}
+	cancel()
 	waitCtx, waitCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer waitCancel()
 	{
@@ -966,7 +847,7 @@ func TestClosedDeliveryFailureRetainedBeforeMemberFinish(t *testing.T) {
 	release()
 	{
 		err := <-produced
-		testassert.Require(t, errors.Is(err, ErrStorage), "closed delivery = %v, want the storage class", err)
+		testassert.Require(t, errors.Is(err, ErrStorage), "delivery = %v, want the storage class", err)
 	}
 	c.mu.Lock()
 	_, present := c.group.members[member.completionID]
@@ -975,191 +856,24 @@ func TestClosedDeliveryFailureRetainedBeforeMemberFinish(t *testing.T) {
 	testassert.Equal(t, finished, 1)
 }
 
-// TestConcurrentClosedDeliveriesSerialize proves two closed deliveries
-// preserve cached and durable order: the second cannot enter storage while
-// the first holds the coordinator, and both commit with agreeing order, each
-// member finishing after its own commit.
-func TestConcurrentClosedDeliveriesSerialize(t *testing.T) {
-	store := emptyStore(t)
-	script := newModelScript()
-	h, cancel := newCancelableHarness(t, store, modelPrepared(script.model), nil)
-	defer cancel()
-	session := createSession(t, h)
-	c := leaseCoordinator(t, h, session)
-	memberA, err := admitLocked(h, c, memberSession, completionChildID)
-	testassert.NoError(t, err)
-	memberB, err := admitLocked(h, c, memberJob, jobFixtureID)
-	testassert.NoError(t, err)
-	closeBackgroundMode(c)
-
-	arrived := make(chan struct{}, 2)
-	gate := make(chan struct{})
-	store.entryHook = func(draft EntryDraft) error {
-		if draft.Kind == EntrySignal {
-			arrived <- struct{}{}
-			<-gate
-		}
-		return nil
-	}
-	resA := make(chan error, 1)
-	resB := make(chan error, 1)
-	go func() {
-		resA <- h.DeliverBackgroundCompletion(context.Background(), session, memberA.completionID, "from child")
-	}()
-	go func() {
-		resB <- h.DeliverBackgroundCompletion(context.Background(), session, memberB.completionID, "from job")
-	}()
-
-	<-arrived           // the first delivery's transaction parks inside storage
-	if c.mu.TryLock() { // the serialization proof: the parked transaction holds the coordinator lock the second delivery must take before it can reach storage
-		c.mu.Unlock()
-		t.Fatalf("the closed delivery released the coordinator before its transaction committed")
-	}
-	close(gate)
-	<-arrived // the second delivery's transaction enters storage only after the release
-
-	{
-		err := <-resA
-		testassert.NoError(t, err)
-	}
-	{
-		err := <-resB
-		testassert.NoError(t, err)
-	}
-	waitMemberDone(t, memberA)
-	waitMemberDone(t, memberB)
-
-	signals := storedSignals(t, store, session)
-	testassert.Equal(t, len(signals), 2)
-	c.mu.Lock()
-	var cached []string
-	for _, entry := range c.graph.Entries {
-		if entry.Signal != nil && entry.Signal.Signal == SignalBackgroundCompletion {
-			cached = append(cached, entry.Signal.RelatedMember.Kind)
-		}
-	}
-	c.mu.Unlock()
-	durable := []string{signals[0].RelatedMember.Kind, signals[1].RelatedMember.Kind}
-	testassert.Require(t, reflect.DeepEqual(cached, durable), "cached signal order %v disagrees with durable order %v", cached, durable)
-}
-
-// TestClosedDeliveryRevisionDrift proves the closed path never retries: a
-// revision drift returns the conflict after one rematerialization with no
-// committed entry, a failing rematerialization returns its own error, and a
-// storage-class failure is latched.
-func TestClosedDeliveryRevisionDrift(t *testing.T) {
-	advanceRevision := func(t *testing.T, store *graphStorage) {
-		t.Helper()
-		err := store.Transact(context.Background(), func(tx Transaction) error {
-			key := RegisterKey{SessionID: testSessionID, Kind: RegisterSession}
-			reg, err := tx.ReadRegister(key)
-			if err != nil {
-				return err
-			}
-			_, err = tx.ReplaceRegister(key, reg.Revision, reg.Payload)
-			return err
-		})
-		testassert.NoError(t, err)
-	}
-
-	t.Run("drift returns the conflict, rematerializes once, finishes the member", func(t *testing.T) {
-		store := freshSessionStore(t)
-		script := newModelScript()
-		h, cancel := newCancelableHarness(t, store, modelPrepared(script.model), nil)
-		defer cancel()
-		c := leaseCoordinator(t, h, testSessionID)
-		member, err := admitLocked(h, c, memberSession, completionChildID)
-		testassert.NoError(t, err)
-		closeBackgroundMode(c)
-		advanceRevision(t, store)
-
-		err = h.DeliverBackgroundCompletion(context.Background(), testSessionID, member.completionID, "x")
-		testassert.Require(t, errors.Is(err, ErrConflict), "drifted delivery = %v, want the conflict class", err)
-		waitMemberDone(t, member)
-		{
-			n := storedEntryCount(store, testSessionID)
-			testassert.Equal(t, n, 0)
-		}
-		c.mu.Lock()
-		revision := c.graph.Session.Revision
-		c.mu.Unlock()
-		testassert.Equal(t, revision, 2)
-	})
-
-	t.Run("failing rematerialization returns corruption", func(t *testing.T) {
-		store := freshSessionStore(t)
-		script := newModelScript()
-		h, cancel := newCancelableHarness(t, store, modelPrepared(script.model), nil)
-		defer cancel()
-		c := leaseCoordinator(t, h, testSessionID)
-		member, err := admitLocked(h, c, memberSession, completionChildID)
-		testassert.NoError(t, err)
-		closeBackgroundMode(c)
-		advanceRevision(t, store)
-		{
-			err := store.Transact(context.Background(), func(tx Transaction) error {
-				key := RegisterKey{SessionID: testSessionID, Kind: RegisterSession}
-				reg, err := tx.ReadRegister(key)
-				if err != nil {
-					return err
-				}
-				_, err = tx.ReplaceRegister(key, reg.Revision, json.RawMessage(`{"bogus":true}`))
-				return err
-			})
-			testassert.NoError(t, err)
-		}
-
-		err = h.DeliverBackgroundCompletion(context.Background(), testSessionID, member.completionID, "x")
-		var corrupt *CorruptionError
-		testassert.Require(t, errors.As(err, &corrupt), "delivery = %v, want the rematerialization corruption", err)
-		waitMemberDone(t, member)
-		{
-			n := storedEntryCount(store, testSessionID)
-			testassert.Equal(t, n, 0)
-		}
-	})
-
-	t.Run("storage-class rematerialization failure is latched", func(t *testing.T) {
-		store := freshSessionStore(t)
-		script := newModelScript()
-		h, cancel := newCancelableHarness(t, store, modelPrepared(script.model), nil)
-		defer cancel()
-		c := leaseCoordinator(t, h, testSessionID)
-		member, err := admitLocked(h, c, memberSession, completionChildID)
-		testassert.NoError(t, err)
-		closeBackgroundMode(c)
-		advanceRevision(t, store)
-		store.registersErr = fmt.Errorf("%w: storage down", ErrStorage)
-
-		err = h.DeliverBackgroundCompletion(context.Background(), testSessionID, member.completionID, "x")
-		testassert.Require(t, errors.Is(err, ErrStorage), "delivery = %v, want the rematerialization storage failure", err)
-		h.mu.Lock()
-		latched := h.storageFailure != nil
-		h.mu.Unlock()
-		testassert.Require(t, latched, "the storage-class rematerialization failure was not latched")
-		waitMemberDone(t, member)
-	})
-}
-
 // TestJobCompletionWaitsForChildSuccessorRetirement proves the recursive
 // completion flow: a job completion arriving while the child Operation runs is
 // queued, the member-finish tail defers, the post-terminal drain admits the
 // completion as the successor Operation, the settlement check defers on the
 // installed run until the successor retires, and the parent-facing result
 // reaches the parent only afterwards — carrying the successor's own text or
-// exactly the header alone for a refusal-only successor, never the
-// predecessor's earlier text.
+// empty content for a refusal-only successor, never the predecessor's earlier
+// text.
 func TestJobCompletionWaitsForChildSuccessorRetirement(t *testing.T) {
 	refusal := turnDelta("stop", "")
 	refusal.RefusalFragment = "no"
-	header := "Session " + completionChildID + ": success"
 	for _, tc := range []struct {
 		name      string
 		successor modelAttempt
 		want      string
 	}{
-		{"text-bearing successor", modelAttempt{stream: streamOf(turnDelta("stop", "final"))}, header + "\nfinal"},
-		{"refusal-only successor", modelAttempt{stream: streamOf(refusal, usageDelta(model.Usage{InputTokens: 2, OutputTokens: 1}))}, header},
+		{"text-bearing successor", modelAttempt{stream: streamOf(turnDelta("stop", "final"))}, "final"},
+		{"refusal-only successor", modelAttempt{stream: streamOf(refusal, usageDelta(model.Usage{InputTokens: 2, OutputTokens: 1}))}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := completionChildGraph(completionParentID, false, OperationSuccess, "", "").storage(t)
@@ -1193,7 +907,7 @@ func TestJobCompletionWaitsForChildSuccessorRetirement(t *testing.T) {
 			<-script.arrived // the child run is parked at its model boundary
 
 			{
-				err := h.DeliverBackgroundCompletion(context.Background(), completionChildID, jobMember.completionID, "job done")
+				err := h.DeliverBackgroundCompletion(context.Background(), completionChildID, jobMember.completionID, BackgroundCompletion{ID: jobFixtureID, Label: "job", Content: "job done"})
 				testassert.NoError(t, err)
 			}
 			waitMemberDone(t, jobMember)
@@ -1225,7 +939,7 @@ func TestJobCompletionWaitsForChildSuccessorRetirement(t *testing.T) {
 				testassert.Equal(t, rec.State.Status, OperationSuccess)
 			}
 			{
-				got := runtimeInputText(t, store, completionParentID)
+				got := deliveredCompletionText(t, store, completionParentID)
 				testassert.Require(t, got == tc.want && !strings.Contains(got, "earlier"), "delivered completion = %q, want %q and never the predecessor's earlier text", got, tc.want)
 			}
 			cC.mu.Lock()
@@ -1293,14 +1007,16 @@ func TestChildCompletionSettledWaitsForBuffers(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			store := completionChildGraph(completionParentID, false, OperationSuccess, "", "child text").storage(t)
 			addRootSession(t, store, completionParentID)
-			h := newTestHarness(t, store, nil)
+			script := newModelScript()
+			h, cancel := newCancelableHarness(t, store, modelPrepared(script.model), nil)
+			defer cancel()
+			watch := watchSettlements(store)
 			cP := leaseCoordinator(t, h, completionParentID)
 			cC := leaseCoordinator(t, h, completionChildID)
 			member, err := admitLocked(h, cP, memberSession, completionChildID)
 			testassert.NoError(t, err)
-			closeBackgroundMode(cP) // the closed path records the report without a model
 			cC.mu.Lock()
-			cC.pendingCompletion = &launchInfo{completionID: member.completionID, outputLimit: 1024, report: true}
+			cC.pendingCompletion = &launchInfo{completionID: member.completionID, label: "child", outputLimit: 1024, report: true}
 			item := &pendingMessage{operationID: "op-2", origin: InputOriginUser, content: admissionContent("later")}
 			if name == "steering" {
 				cC.steering = append(cC.steering, item)
@@ -1325,35 +1041,69 @@ func TestChildCompletionSettledWaitsForBuffers(t *testing.T) {
 			cC.mu.Unlock()
 			h.childCompletionSettled(cC, "")
 			waitMemberDone(t, member)
-			signals := storedSignals(t, store, completionParentID)
-			testassert.Require(t, len(signals) == 1 && signals[0].Content == "Session "+completionChildID+": success\nchild text", "committed signal = %+v, want the quiet child's report", signals)
+			watch.next() // the parent completion's own Operation settles
+			completions := storedCompletions(t, store, completionParentID)
+			testassert.Require(t, len(completions) == 1 && completions[0].Label == "child" && completions[0].Content == "child text", "committed completion = %+v, want the quiet child's report", completions)
 		})
 	}
 }
 
-// TestChildCompletionRendersParentFacingText proves the rendered report per
-// settlement status: the stable Session-and-status header, followed by the
-// last assistant text of the settled Operation on success and interruption,
-// the failure detail on failure, and the header alone when the body is empty —
-// each delivered to the idle parent under the completion identity.
+// TestChildCompletionRendersParentFacingText proves the rendered report
+// content per settlement status: the joined text of the Session's last
+// assistant entry on success, the settlement detail followed by a newline and
+// that text when the latest settlement failed or was interrupted, and the
+// detail or text alone when the other is empty.
 func TestChildCompletionRendersParentFacingText(t *testing.T) {
-	header := "Session " + completionChildID + ": "
+	// failureAfterEarlier extends the successful single-Operation fixture
+	// with a later failed Operation that carries no assistant text.
+	failureAfterEarlier := func(parentID string) *testGraph {
+		graph := completionChildGraph(parentID, false, OperationSuccess, "", "earlier")
+		stamped := testTime
+		second := validOperationRecord()
+		second.Admission.SessionID = completionChildID
+		second.Admission.OperationID = "child-op-2"
+		second.Admission.AdmittedEntry = EntryRef{SessionID: completionChildID, EntryID: hexID(4)}
+		second.State.Status = OperationFailure
+		second.State.SettledAt = &stamped
+		second.State.Terminal = &OperationTerminal{SettlementEntry: EntryRef{SessionID: completionChildID, EntryID: hexID(6)}, Detail: "boom"}
+		input := validInputEntry("child-op-2")
+		input.SessionID = completionChildID
+		input.EntryID = hexID(4)
+		settlement := validSettlementEntry()
+		settlement.SessionID = completionChildID
+		settlement.EntryID = hexID(6)
+		settlement.OperationID = "child-op-2"
+		settlement.Status = OperationFailure
+		settlement.Detail = "boom"
+		graph.ops = append(graph.ops, second)
+		graph.entries = append(graph.entries,
+			testEntry{env: Entry{SessionID: completionChildID, ID: hexID(4), OperationID: "child-op-2", Kind: EntryInput, Sequence: 4, CommittedAt: testTime}, input: &input},
+			testEntry{env: Entry{SessionID: completionChildID, ID: hexID(6), OperationID: "child-op-2", Kind: EntryOperationSettlement, Sequence: 5, CommittedAt: testTime}, settlement: &settlement},
+		)
+		return graph
+	}
 	cases := []struct {
 		name          string
 		status        OperationState
 		detail        string
 		assistantText string
 		want          string
+		graph         func(parentID string) *testGraph
 	}{
-		{"success assistant text", OperationSuccess, "", "done", header + "success\ndone"},
-		{"empty success header", OperationSuccess, "", "", header + "success"},
-		{"interruption header", OperationInterruption, "stopped", "", header + "interruption"},
-		{"interruption assistant text", OperationInterruption, "stopped", "halted", header + "interruption\nhalted"},
-		{"failure detail", OperationFailure, "boom", "ignored", header + "failure\nboom"},
+		{"success assistant text", OperationSuccess, "", "done", "done", nil},
+		{"empty success", OperationSuccess, "", "", "", nil},
+		{"interruption detail", OperationInterruption, "stopped", "", "stopped", nil},
+		{"interruption detail and text", OperationInterruption, "stopped", "halted", "stopped\nhalted", nil},
+		{"failure detail and text", OperationFailure, "boom", "ignored", "boom\nignored", nil},
+		{"failure after an earlier Operation's text", OperationFailure, "boom", "", "boom", failureAfterEarlier},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			store := completionChildGraph(completionParentID, false, tc.status, tc.detail, tc.assistantText).storage(t)
+			graph := completionChildGraph(completionParentID, false, tc.status, tc.detail, tc.assistantText)
+			if tc.graph != nil {
+				graph = tc.graph(completionParentID)
+			}
+			store := graph.storage(t)
 			addRootSession(t, store, completionParentID)
 			script := newModelScript()
 			h, cancel := newCancelableHarness(t, store, modelPrepared(script.model), nil)
@@ -1364,7 +1114,7 @@ func TestChildCompletionRendersParentFacingText(t *testing.T) {
 			member, err := admitLocked(h, cP, memberSession, completionChildID)
 			testassert.NoError(t, err)
 			cC.mu.Lock()
-			cC.pendingCompletion = &launchInfo{completionID: member.completionID, outputLimit: 1024, report: true}
+			cC.pendingCompletion = &launchInfo{completionID: member.completionID, label: "child", outputLimit: 1024, report: true}
 			cC.mu.Unlock()
 
 			h.childCompletionSettled(cC, "")
@@ -1375,8 +1125,10 @@ func TestChildCompletionRendersParentFacingText(t *testing.T) {
 				testassert.Equal(t, rec.State.Status, OperationSuccess)
 			}
 			{
-				got := runtimeInputText(t, store, completionParentID)
-				testassert.Equal(t, got, tc.want)
+				completions := storedCompletions(t, store, completionParentID)
+				testassert.Require(t, len(completions) == 1, "committed completions = %+v, want one", completions)
+				testassert.Equal(t, completions[0].Content, tc.want)
+				testassert.Require(t, completions[0].ID == completionChildID && completions[0].Label == "child", "completion identity/label = %q/%q, want the child and its start label", completions[0].ID, completions[0].Label)
 			}
 			cC.mu.Lock()
 			pending := cC.pendingCompletion
@@ -1386,13 +1138,11 @@ func TestChildCompletionRendersParentFacingText(t *testing.T) {
 	}
 }
 
-// TestChildCompletionTruncatesAtOutputLimit proves the rendered report body is
-// capped at the requested limit in UTF-8 bytes, retaining the longest
-// complete-character prefix that fits the trailing marker, while the header
-// stays whole.
+// TestChildCompletionTruncatesAtOutputLimit proves the rendered report content
+// is capped at the requested limit in UTF-8 bytes, retaining the longest
+// complete-character prefix that fits the trailing marker.
 func TestChildCompletionTruncatesAtOutputLimit(t *testing.T) {
 	text := strings.Repeat("é", 700) // 1400 UTF-8 bytes
-	header := "Session " + completionChildID + ": success"
 	cases := []struct {
 		name  string
 		limit int
@@ -1406,49 +1156,44 @@ func TestChildCompletionTruncatesAtOutputLimit(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			store := completionChildGraph(completionParentID, false, OperationSuccess, "", text).storage(t)
 			addRootSession(t, store, completionParentID)
-			h := newTestHarness(t, store, nil)
+			script := newModelScript()
+			h, cancel := newCancelableHarness(t, store, modelPrepared(script.model), nil)
+			defer cancel()
+			watch := watchSettlements(store)
 			cC := leaseCoordinator(t, h, completionChildID)
 			cP := leaseCoordinator(t, h, completionParentID)
 			member, err := admitLocked(h, cP, memberSession, completionChildID)
 			testassert.NoError(t, err)
-			closeBackgroundMode(cP) // the closed path records the rendered content verbatim
 			cC.mu.Lock()
-			cC.pendingCompletion = &launchInfo{completionID: member.completionID, outputLimit: tc.limit, report: true}
+			cC.pendingCompletion = &launchInfo{completionID: member.completionID, label: "child", outputLimit: tc.limit, report: true}
 			cC.mu.Unlock()
 
 			h.childCompletionSettled(cC, "")
 			waitMemberDone(t, member)
-			signals := storedSignals(t, store, completionParentID)
-			testassert.Equal(t, len(signals), 1)
+			watch.next()
+			completions := storedCompletions(t, store, completionParentID)
+			testassert.Equal(t, len(completions), 1)
 			{
-				got := signals[0].Content
-				testassert.Equal(t, got, header+"\n"+tc.body)
+				got := completions[0].Content
+				testassert.Equal(t, got, tc.body)
 			}
-			testassert.Require(t, len(signals[0].Content) <= len(header)+1+tc.limit, "truncated report exceeds the body limit: %d > %d", len(signals[0].Content), len(header)+1+tc.limit)
+			testassert.Require(t, len(completions[0].Content) <= tc.limit, "truncated report exceeds the body limit: %d > %d", len(completions[0].Content), tc.limit)
 		})
 	}
 }
 
-// TestChildCompletionWholeReportBound proves the whole-report bound applies in
-// addition to the requested body limit: the body loses exactly the room the
-// header and separator take, the marker counts against the bound, and the
-// identity-and-status header survives verbatim.
+// TestChildCompletionWholeReportBound proves the whole-content bound applies in
+// addition to the requested body limit: the marker counts against the bound,
+// and a zero limit keeps the 1 MiB bound.
 func TestChildCompletionWholeReportBound(t *testing.T) {
-	store := completionChildGraph(completionParentID, false, OperationSuccess, "", strings.Repeat("x", maxCompletionReportBytes)).storage(t)
+	store := completionChildGraph(completionParentID, false, OperationSuccess, "", strings.Repeat("x", maxCompletionReportBytes+100)).storage(t)
 	graph, err := validateFixture(t, store, completionChildID)
 	testassert.NoError(t, err)
-
-	header := "Session " + completionChildID + ": success"
-	got := childCompletionContent(graph, 2*maxCompletionReportBytes)
-	testassert.Require(t, len(got) <= maxCompletionReportBytes, "whole report = %d bytes, want at most %d", len(got), maxCompletionReportBytes)
-	testassert.Require(t, strings.HasPrefix(got, header+"\n"), "whole report does not carry the unchanged header")
-	testassert.Require(t, strings.HasSuffix(got, "\n[truncated]"), "whole report does not carry the truncation marker")
-	body := strings.TrimPrefix(got, header+"\n")
-	testassert.Equal(t, len(body), maxCompletionReportBytes-len(header)-1)
 
 	zero := childCompletionContent(graph, 0)
 	testassert.Require(t, len(zero) <= maxCompletionReportBytes, "zero-limit report = %d bytes, want at most %d", len(zero), maxCompletionReportBytes)
 	testassert.Require(t, strings.HasSuffix(zero, "\n[truncated]"), "zero-limit report does not carry the truncation marker")
+	testassert.Equal(t, len(zero), maxCompletionReportBytes)
 }
 
 // TestShutdownContendedRetirementDiscardsBuffers proves the shutdown case of the
@@ -1474,7 +1219,7 @@ func TestShutdownContendedRetirementDiscardsBuffers(t *testing.T) {
 	jobMember, err := admitLocked(h, childC, memberJob, jobFixtureID)
 	testassert.NoError(t, err)
 	{
-		err := h.DeliverBackgroundCompletion(context.Background(), child, jobMember.completionID, "discarded report")
+		err := h.DeliverBackgroundCompletion(context.Background(), child, jobMember.completionID, BackgroundCompletion{ID: jobFixtureID, Label: "job", Content: "discarded report"})
 		testassert.NoError(t, err)
 	}
 	waitMemberDone(t, jobMember) // the handoff buffers the report under the running child
@@ -1514,46 +1259,113 @@ func TestShutdownContendedRetirementDiscardsBuffers(t *testing.T) {
 		t.Fatal("Wait did not join after the contended reservation released")
 	}
 
-	// The retired run discarded both FIFOs, so its quiet notification settled
-	// the child's own report as the parent's closed-path signal; the discarded
-	// buffered report never reappeared.
+	// The retired run discarded both FIFOs, so its quiet notification tried to
+	// settle the child's own report against the closing Harness; the report is
+	// refused exactly as a message is and never becomes a record, and the
+	// discarded buffered report never reappeared.
 	childC.mu.Lock()
 	discarded := len(childC.steering) + len(childC.queued)
 	childC.mu.Unlock()
 	testassert.Equal(t, discarded, 0)
-	testassert.Require(t, len(storedSignals(t, store, child)) == 0, "discarded report signals = %+v, want none", storedSignals(t, store, child))
-	rootSignals := storedSignals(t, store, root)
-	testassert.Require(t, len(rootSignals) == 1 && rootSignals[0].RelatedMember != nil && rootSignals[0].RelatedMember.Kind == "session" && rootSignals[0].RelatedMember.ID == child && strings.HasPrefix(rootSignals[0].Content, "Session "+child+": ") && !strings.Contains(rootSignals[0].Content, "discarded report"), "root signals = %+v, want the child's own settled report and not the discarded item", rootSignals)
+	testassert.Require(t, len(storedCompletions(t, store, child)) == 0, "discarded report completions = %+v, want none", storedCompletions(t, store, child))
+	testassert.Require(t, len(storedCompletions(t, store, root)) == 0, "root completions = %+v, want the closing Harness to drop the child's report", storedCompletions(t, store, root))
 }
 
-// TestBufferedCompletionSignalRemovesItsHead proves the coherent fallback
-// adoption: the signal producer removes the selected buffered head under the
-// same lock that commits the signal, so no reader can observe the committed
-// signal and the pending item together.
-func TestBufferedCompletionSignalRemovesItsHead(t *testing.T) {
-	store := freshSessionStore(t)
-	h := newTestHarness(t, store, nil)
-	c := leaseCoordinator(t, h, testSessionID)
+// TestBackgroundCompletionOrderAfterQueuedInput proves the reservation order:
+// a queued input submitted before the completion keeps its place even while
+// the finishing Operation's settlement holds the admission reservation, so the
+// completion's Operation is admitted only after the queued input's Operation
+// settles.
+func TestBackgroundCompletionOrderAfterQueuedInput(t *testing.T) {
+	store := emptyStore(t)
+	script := newModelScript()
+	script.gate = make(chan struct{})
+	settled := make(chan struct{}, 1)
+	settlementGate := make(chan struct{})
+	h, cancel := newCancelableHarness(t, store, modelPrepared(script.model), nil)
+	h.deps.Observe = func(fact HarnessFact) {
+		if fact.Kind != FactOperationSettled || fact.OperationID != "op-1" {
+			return
+		}
+		select {
+		case settled <- struct{}{}:
+		default:
+		}
+		<-settlementGate
+	}
+	defer cancel()
+	session := createSession(t, h)
+	c := leaseCoordinator(t, h, session)
 	member, err := admitLocked(h, c, memberSession, completionChildID)
 	testassert.NoError(t, err)
-	item := completionItem(member, admissionContent("buffered report"))
-	c.mu.Lock()
-	c.steering = append(c.steering, item)
-	c.bumpLocalRevision()
-	c.mu.Unlock()
-
 	{
-		err := h.deliverClosedCompletion(c, completionMember(member), "buffered report", item)
+		_, err := submitText(t, h, session, "op-1", MessageModeRegular, "hello")
 		testassert.NoError(t, err)
 	}
-	signals := storedSignals(t, store, testSessionID)
-	testassert.Require(t, len(signals) == 1 && signals[0].Content == "buffered report", "committed signals = %+v, want the fallback record", signals)
-	view, err := h.ReadSessionView(context.Background(), testSessionID)
-	testassert.NoError(t, err)
-	testassert.Require(t, len(view.Steering)+len(view.Queued) == 0, "the view shows a buffered item beside the committed signal: steering %+v queued %+v", view.Steering, view.Queued)
-	testassert.Require(t, storedEntryCount(store, testSessionID) == 1, "the session carries %d entries, want the signal alone", storedEntryCount(store, testSessionID))
+	<-script.arrived // op-1 is parked at its model boundary
 	{
-		got := entryTexts(t, store, testSessionID)
-		testassert.Require(t, len(got) == 0, "the buffered report also committed an input entry: %q", got)
+		_, err := submitText(t, h, session, "op-2", MessageModeQueued, "later")
+		testassert.NoError(t, err)
 	}
+
+	// Release op-1: its terminal settlement commits and parks in the observer
+	// while the finishing Operation still holds the admission reservation.
+	script.releaseGate()
+	<-settled
+
+	delivered := make(chan error, 1)
+	go func() {
+		delivered <- h.DeliverBackgroundCompletion(context.Background(), session, member.completionID, BackgroundCompletion{ID: completionChildID, Label: "child", Content: "completion"})
+	}()
+	// A delivery that takes the reservation cannot return while the finishing
+	// Operation holds it; one that bypasses the reservation enqueues
+	// immediately.
+	enqueuedBeforeSettlement := false
+	select {
+	case err := <-delivered:
+		testassert.NoError(t, err)
+		enqueuedBeforeSettlement = true
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(settlementGate)
+	if !enqueuedBeforeSettlement {
+		{
+			err := <-delivered
+			testassert.NoError(t, err)
+		}
+	}
+	awaitOperationTerminal(t, store, session, "op-2", OperationSuccess)
+	awaitOperationTerminal(t, store, session, member.completionID, OperationSuccess)
+	awaitHarnessQuiet(t, h, session)
+
+	graph, err := validateFixture(t, store, session)
+	testassert.NoError(t, err)
+	queued, ok := graph.Operation("op-2")
+	testassert.Require(t, ok && queued.State.SettledAt != nil, "queued input operation = %+v, want a settled Operation", queued.State)
+	completion, ok := graph.Operation(member.completionID)
+	testassert.Require(t, ok, "the completion admitted no Operation")
+	testassert.Require(t, !completion.Admission.AdmittedAt.Before(*queued.State.SettledAt), "the completion was admitted at %s, before the queued input's Operation settled at %s", completion.Admission.AdmittedAt, *queued.State.SettledAt)
+}
+
+// TestBackgroundCompletionDroppedWhileClosing proves the shutdown rule: a
+// completion delivered once the harness is closing is dropped — nothing is
+// recorded — and its member finishes.
+func TestBackgroundCompletionDroppedWhileClosing(t *testing.T) {
+	store := emptyStore(t)
+	h, cancel := newCancelableHarness(t, store, PreparedExecution{}, nil)
+	defer cancel()
+	session := createSession(t, h)
+	c := leaseCoordinator(t, h, session)
+	member, err := admitLocked(h, c, memberSession, completionChildID)
+	testassert.NoError(t, err)
+
+	cancel() // the harness is closing
+	_ = h.DeliverBackgroundCompletion(context.Background(), session, member.completionID, BackgroundCompletion{ID: completionChildID, Label: "child", Content: "late report"})
+	waitMemberDone(t, member)
+	testassert.Require(t, storedEntryCount(store, session) == 0, "the closing harness recorded %d entries, want the completion dropped", storedEntryCount(store, session))
+	testassert.Require(t, !storedOperationExists(store, session, member.completionID), "the closing harness admitted the completion's Operation")
+	c.mu.Lock()
+	live := liveBackground(c)
+	c.mu.Unlock()
+	testassert.Require(t, !live, "the dropped completion left its member live")
 }

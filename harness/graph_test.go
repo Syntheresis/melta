@@ -295,14 +295,14 @@ func (t *graphTx) DeleteSession(sessionID string) error {
 // testEntry is one fixture entry: the envelope identity plus exactly one
 // typed payload to encode, or a raw payload override for corruption.
 type testEntry struct {
-	env         Entry
-	input       *inputEntry
-	assistant   *assistantEntry
-	toolResult  *toolResultEntry
-	signal      *signalEntry
-	settlement  *operationSettlementEntry
-	compaction  *contextCheckpointEntry
-	rawOverride json.RawMessage
+	env                  Entry
+	input                *inputEntry
+	assistant            *assistantEntry
+	toolResult           *toolResultEntry
+	backgroundCompletion *backgroundCompletionEntry
+	settlement           *operationSettlementEntry
+	compaction           *contextCheckpointEntry
+	rawOverride          json.RawMessage
 }
 
 // testGraph assembles one Session fixture and encodes it into graphStorage
@@ -349,8 +349,8 @@ func (g *testGraph) storage(t testing.TB) *graphStorage {
 			raw, err := encodeToolResultEntry(*entry.toolResult)
 			testassert.NoError(t, err)
 			env.Payload = raw
-		case entry.signal != nil:
-			raw, err := encodeSignalEntry(*entry.signal)
+		case entry.backgroundCompletion != nil:
+			raw, err := encodeBackgroundCompletionEntry(*entry.backgroundCompletion)
 			testassert.NoError(t, err)
 			env.Payload = raw
 		case entry.settlement != nil:
@@ -412,6 +412,28 @@ func validTestGraph() *testGraph {
 func validateFixture(t *testing.T, store *graphStorage, sessionID string) (*sessionGraph, error) {
 	t.Helper()
 	return validateSessionGraph(context.Background(), store, sessionID)
+}
+
+// settledBackgroundCompletion returns one terminal background_completion
+// Operation and its one owned completion entry plus settlement entry.
+func settledBackgroundCompletion(operationID, entryID, settlementID string, sequence int64) (OperationRecord, []testEntry) {
+	op := validOperationRecord()
+	op.Admission.OperationID = operationID
+	op.Admission.RequestKind = RequestKindBackgroundCompletion
+	op.Admission.AdmittedEntry = EntryRef{}
+	stamped := testTime
+	op.State.Status = OperationSuccess
+	op.State.SettledAt = &stamped
+	op.State.Terminal = &OperationTerminal{SettlementEntry: EntryRef{SessionID: testSessionID, EntryID: settlementID}}
+	settlement := validSettlementEntry()
+	settlement.EntryID = settlementID
+	settlement.OperationID = operationID
+	completion := validBackgroundCompletionEntry(operationID)
+	completion.EntryID = entryID
+	return op, []testEntry{
+		{env: Entry{SessionID: testSessionID, ID: entryID, OperationID: operationID, Kind: EntryBackgroundCompletion, Sequence: sequence, CommittedAt: testTime}, backgroundCompletion: &completion},
+		{env: Entry{SessionID: testSessionID, ID: settlementID, OperationID: operationID, Kind: EntryOperationSettlement, Sequence: sequence + 1, CommittedAt: testTime}, settlement: &settlement},
+	}
 }
 
 func TestEvidenceAdvertisementAndCopiedPrefix(t *testing.T) {
@@ -600,13 +622,13 @@ func TestGraphValidatorAcceptsCoherentSessions(t *testing.T) {
 	t.Run("running request names a later canonical tail", func(t *testing.T) {
 		comp := validCompactionEntry(testOpID)
 		comp.EntryID = hexID(5)
-		signal := validSignalEntry(testOpID)
-		signal.EntryID = hexID(6)
 		fixture := validTestGraph()
+		op, completionEntries := settledBackgroundCompletion("op-2", hexID(6), hexID(7), 4)
+		fixture.ops = append(fixture.ops, op)
 		fixture.entries = append(fixture.entries,
 			testEntry{env: Entry{SessionID: testSessionID, ID: hexID(5), OperationID: testOpID, Kind: EntryCompaction, Sequence: 3, CommittedAt: testTime}, compaction: &comp},
-			testEntry{env: Entry{SessionID: testSessionID, ID: hexID(6), OperationID: testOpID, Kind: EntrySignal, Sequence: 4, CommittedAt: testTime}, signal: &signal},
 		)
+		fixture.entries = append(fixture.entries, completionEntries...)
 		fixture.session.State.CheckpointEntryID = hexID(5)
 		fixture.ops[0].State.Request = &RunningRequest{RequestID: "request-active", Purpose: InvocationPurposeConversation, CheckpointEntryID: hexID(5), BoundaryEntryID: hexID(6)}
 		if _, err := validateFixture(t, fixture.storage(t), testSessionID); err != nil {
@@ -744,14 +766,13 @@ func TestGraphValidatorAcceptsCoherentSessions(t *testing.T) {
 		copiedResult := validToolResultEntry("")
 		copiedResult.EntryID = hexID(3)
 		copiedResult.AssistantEntry = EntryRef{SessionID: testSessionID, EntryID: hexID(2)}
-		copiedSignal := validSignalEntry("")
-		copiedSignal.EntryID = hexID(4)
-		copiedSignal.RelatedOperation = &operationRef{SessionID: otherSession(), OperationID: "source-op"}
+		copiedCompletion := validBackgroundCompletionEntry("")
+		copiedCompletion.EntryID = hexID(4)
 		fixture.entries = []testEntry{
 			{env: Entry{SessionID: testSessionID, ID: hexID(1), Kind: EntryInput, Sequence: 1, CommittedAt: testTime}, input: &copiedInput},
 			{env: Entry{SessionID: testSessionID, ID: hexID(2), Kind: EntryAssistant, Sequence: 2, CommittedAt: testTime}, assistant: &copiedAssistant},
 			{env: Entry{SessionID: testSessionID, ID: hexID(3), Kind: EntryToolResult, Sequence: 3, CommittedAt: testTime}, toolResult: &copiedResult},
-			{env: Entry{SessionID: testSessionID, ID: hexID(4), Kind: EntrySignal, Sequence: 4, CommittedAt: testTime}, signal: &copiedSignal},
+			{env: Entry{SessionID: testSessionID, ID: hexID(4), Kind: EntryBackgroundCompletion, Sequence: 4, CommittedAt: testTime}, backgroundCompletion: &copiedCompletion},
 		}
 		{
 			_, err := validateFixture(t, fixture.storage(t), testSessionID)
@@ -1341,11 +1362,9 @@ func TestGraphValidatorSurfacesCorruption(t *testing.T) {
 			assistant.RequestID = hexID(2)
 			assistant.Evidence.BoundaryEntryID = hexID(3) // a projectable entry committed after the assistant
 			fixture.entries[1].assistant = &assistant
-			signal := validSignalEntry(testOpID)
-			signal.EntryID = hexID(3)
-			fixture.entries = append(fixture.entries, testEntry{
-				env: Entry{SessionID: testSessionID, ID: hexID(3), OperationID: testOpID, Kind: EntrySignal, Sequence: 3, CommittedAt: testTime}, signal: &signal,
-			})
+			op, completionEntries := settledBackgroundCompletion("op-2", hexID(3), hexID(4), 3)
+			fixture.ops = append(fixture.ops, op)
+			fixture.entries = append(fixture.entries, completionEntries...)
 		}},
 		{"assistant evidence names a foreign boundary entry", func(t *testing.T, fixture *testGraph) {
 			assistant := validAssistantEntry(testOpID)
@@ -1535,13 +1554,12 @@ func TestGraphValidatorForkReferenceRules(t *testing.T) {
 		copiedAssistant := validAssistantEntry("")
 		copiedAssistant.EntryID = hexID(2)
 		copiedAssistant.RequestID = hexID(2)
-		copiedSignal := validSignalEntry("")
-		copiedSignal.EntryID = hexID(3)
-		copiedSignal.RelatedOperation = &operationRef{SessionID: otherSession(), OperationID: "source-op"}
+		copiedCompletion := validBackgroundCompletionEntry("")
+		copiedCompletion.EntryID = hexID(3)
 		fork.entries = []testEntry{
 			{env: Entry{SessionID: testSessionID, ID: hexID(1), Kind: EntryInput, Sequence: 1, CommittedAt: testTime}, input: &copiedInput},
 			{env: Entry{SessionID: testSessionID, ID: hexID(2), Kind: EntryAssistant, Sequence: 2, CommittedAt: testTime}, assistant: &copiedAssistant},
-			{env: Entry{SessionID: testSessionID, ID: hexID(3), Kind: EntrySignal, Sequence: 3, CommittedAt: testTime}, signal: &copiedSignal},
+			{env: Entry{SessionID: testSessionID, ID: hexID(3), Kind: EntryBackgroundCompletion, Sequence: 3, CommittedAt: testTime}, backgroundCompletion: &copiedCompletion},
 		}
 		return fork
 	}
@@ -1598,87 +1616,101 @@ func TestGraphValidatorForkReferenceRules(t *testing.T) {
 		wantCorruption(t, err)
 	})
 
-	t.Run("owned signal resolves its related operation", func(t *testing.T) {
-		fixture := validTestGraph()
-		owned := validSignalEntry(testOpID)
-		owned.EntryID = hexID(3)
-		fixture.entries = append(fixture.entries, testEntry{
-			env:    Entry{SessionID: testSessionID, ID: hexID(3), OperationID: testOpID, Kind: EntrySignal, Sequence: 3, CommittedAt: testTime},
-			signal: &owned,
-		})
-		{
-			_, err := validateFixture(t, fixture.storage(t), testSessionID)
-			testassert.NoError(t, err)
-		}
-	})
-
-	t.Run("owned signal with unresolvable operation", func(t *testing.T) {
-		fixture := validTestGraph()
-		owned := validSignalEntry(testOpID)
-		owned.EntryID = hexID(3)
-		owned.RelatedOperation = &operationRef{SessionID: testSessionID, OperationID: "ghost"}
-		fixture.entries = append(fixture.entries, testEntry{
-			env:    Entry{SessionID: testSessionID, ID: hexID(3), OperationID: testOpID, Kind: EntrySignal, Sequence: 3, CommittedAt: testTime},
-			signal: &owned,
-		})
-		_, err := validateFixture(t, fixture.storage(t), testSessionID)
-		wantCorruption(t, err)
-	})
 }
 
-// TestGraphValidatorBackgroundCompletionOwnership proves the fork-prefix
-// ownership exception: every non-fork Session — root or child — may carry
-// operationless background_completion entries, in a fork such entries are
-// exempt from prefix ordering, and every other operationless entry keeps the
-// existing rules.
+// TestGraphValidatorBackgroundCompletionOwnership proves the completion
+// ownership rule: a background_completion entry is owned by the
+// background_completion Operation it starts, each such Operation owns exactly
+// one, no other Operation kind owns one, and a copied fork-prefix entry is
+// operationless and part of the copied prefix.
 func TestGraphValidatorBackgroundCompletionOwnership(t *testing.T) {
-	completion := func(entryID string, sequence int64) testEntry {
-		sig := validBackgroundCompletionEntry()
-		sig.EntryID = entryID
-		return testEntry{env: Entry{SessionID: testSessionID, ID: entryID, Kind: EntrySignal, Sequence: sequence, CommittedAt: testTime}, signal: &sig}
+	completionEntry := func(operationID, entryID string, sequence int64) testEntry {
+		v := validBackgroundCompletionEntry(operationID)
+		v.EntryID = entryID
+		return testEntry{env: Entry{SessionID: testSessionID, ID: entryID, OperationID: operationID, Kind: EntryBackgroundCompletion, Sequence: sequence, CommittedAt: testTime}, backgroundCompletion: &v}
 	}
 
-	t.Run("root with operationless completion validates", func(t *testing.T) {
-		fixture := &testGraph{session: validSessionRecord()}
-		fixture.entries = []testEntry{completion(hexID(9), 1)}
-		{
-			_, err := validateFixture(t, fixture.storage(t), testSessionID)
-			testassert.NoError(t, err)
-		}
-	})
-
-	t.Run("child with operationless completion validates", func(t *testing.T) {
-		fixture := &testGraph{session: validSessionRecord()}
-		fixture.session.Identity.OwnerSessionID = otherSession()
-		fixture.entries = []testEntry{completion(hexID(9), 1)}
-		{
-			_, err := validateFixture(t, fixture.storage(t), testSessionID)
-			testassert.NoError(t, err)
-		}
-	})
-
-	t.Run("fork completion exempt from prefix ordering", func(t *testing.T) {
+	t.Run("owned by its background_completion Operation validates", func(t *testing.T) {
 		fixture := validTestGraph()
-		fixture.session.Identity.SourceSessionID = otherSession()
-		fixture.session.Identity.SourceBoundaryEntryID = otherEntry()
-		fixture.entries = append(fixture.entries, completion(hexID(9), 3))
+		op, entries := settledBackgroundCompletion("op-2", hexID(3), hexID(4), 3)
+		fixture.ops = append(fixture.ops, op)
+		fixture.entries = append(fixture.entries, entries...)
 		{
 			_, err := validateFixture(t, fixture.storage(t), testSessionID)
 			testassert.NoError(t, err)
 		}
 	})
 
-	t.Run("operationless fixed-kind signal on a child corrupts", func(t *testing.T) {
+	t.Run("owned by a message Operation corrupts", func(t *testing.T) {
+		fixture := validTestGraph()
+		fixture.entries = append(fixture.entries, completionEntry(testOpID, hexID(3), 3))
+		_, err := validateFixture(t, fixture.storage(t), testSessionID)
+		corrupt := wantCorruption(t, err)
+		testassert.Require(t, strings.Contains(corrupt.Detail, "owned by operation"), "corruption detail = %q, want the ownership rule", corrupt.Detail)
+	})
+
+	t.Run("background_completion Operation with no completion corrupts", func(t *testing.T) {
+		fixture := validTestGraph()
+		op, entries := settledBackgroundCompletion("op-2", hexID(3), hexID(4), 3)
+		fixture.ops = append(fixture.ops, op)
+		fixture.entries = append(fixture.entries, entries[1]) // the settlement alone
+		_, err := validateFixture(t, fixture.storage(t), testSessionID)
+		corrupt := wantCorruption(t, err)
+		testassert.Require(t, strings.Contains(corrupt.Detail, "owns 0 completion entries"), "corruption detail = %q, want the exactly-one rule", corrupt.Detail)
+	})
+
+	t.Run("background_completion Operation with two completions corrupts", func(t *testing.T) {
+		fixture := validTestGraph()
+		op, entries := settledBackgroundCompletion("op-2", hexID(3), hexID(4), 3)
+		fixture.ops = append(fixture.ops, op)
+		second := completionEntry("op-2", hexID(5), 5)
+		fixture.entries = append(fixture.entries, entries[0], entries[1], second)
+		_, err := validateFixture(t, fixture.storage(t), testSessionID)
+		corrupt := wantCorruption(t, err)
+		testassert.Require(t, strings.Contains(corrupt.Detail, "owns 2 completion entries"), "corruption detail = %q, want the exactly-one rule", corrupt.Detail)
+	})
+
+	t.Run("operationless completion on a root corrupts", func(t *testing.T) {
 		fixture := &testGraph{session: validSessionRecord()}
-		fixture.session.Identity.OwnerSessionID = otherSession()
-		copied := validSignalEntry("")
-		copied.EntryID = hexID(9)
-		fixture.entries = []testEntry{
-			{env: Entry{SessionID: testSessionID, ID: hexID(9), Kind: EntrySignal, Sequence: 1, CommittedAt: testTime}, signal: &copied},
-		}
+		fixture.entries = []testEntry{completionEntry("", hexID(9), 1)}
 		_, err := validateFixture(t, fixture.storage(t), testSessionID)
 		corrupt := wantCorruption(t, err)
 		testassert.Require(t, strings.Contains(corrupt.Detail, "root Session carries independently copied entry"), "corruption detail = %q, want the copied-entry rule", corrupt.Detail)
+	})
+
+	t.Run("operationless completion on a child corrupts", func(t *testing.T) {
+		fixture := &testGraph{session: validSessionRecord()}
+		fixture.session.Identity.OwnerSessionID = otherSession()
+		fixture.entries = []testEntry{completionEntry("", hexID(9), 1)}
+		_, err := validateFixture(t, fixture.storage(t), testSessionID)
+		corrupt := wantCorruption(t, err)
+		testassert.Require(t, strings.Contains(corrupt.Detail, "root Session carries independently copied entry"), "corruption detail = %q, want the copied-entry rule", corrupt.Detail)
+	})
+
+	t.Run("fork completion in the copied prefix validates", func(t *testing.T) {
+		fixture := &testGraph{session: validSessionRecord()}
+		fixture.session.Identity.SourceSessionID = otherSession()
+		fixture.session.Identity.SourceBoundaryEntryID = otherEntry()
+		copied := validInputEntry("")
+		copied.EntryID = hexID(1)
+		fixture.entries = []testEntry{
+			{env: Entry{SessionID: testSessionID, ID: hexID(1), Kind: EntryInput, Sequence: 1, CommittedAt: testTime}, input: &copied},
+			completionEntry("", hexID(2), 2),
+		}
+		{
+			_, err := validateFixture(t, fixture.storage(t), testSessionID)
+			testassert.NoError(t, err)
+		}
+	})
+
+	t.Run("fork completion after an owned entry corrupts", func(t *testing.T) {
+		fixture := validTestGraph()
+		fixture.session.Identity.SourceSessionID = otherSession()
+		fixture.session.Identity.SourceBoundaryEntryID = otherEntry()
+		fixture.entries = append(fixture.entries, completionEntry("", hexID(9), 3))
+		_, err := validateFixture(t, fixture.storage(t), testSessionID)
+		corrupt := wantCorruption(t, err)
+		testassert.Require(t, strings.Contains(corrupt.Detail, "does not precede"), "corruption detail = %q, want the prefix ordering rule", corrupt.Detail)
 	})
 }
 
@@ -1758,12 +1790,10 @@ func TestGraphValidatorCompactionRules(t *testing.T) {
 
 	t.Run("boundary after the compaction sequence corrupts", func(t *testing.T) {
 		fixture := validTestGraph()
-		signal := validSignalEntry(testOpID)
-		signal.EntryID = hexID(4)
-		fixture.entries = append(fixture.entries,
-			compactionAt(hexID(3), hexID(4), testOpID, 3),
-			testEntry{env: Entry{SessionID: testSessionID, ID: hexID(4), OperationID: testOpID, Kind: EntrySignal, Sequence: 4, CommittedAt: testTime}, signal: &signal},
-		)
+		op, completionEntries := settledBackgroundCompletion("op-2", hexID(4), hexID(5), 4)
+		fixture.ops = append(fixture.ops, op)
+		fixture.entries = append(fixture.entries, compactionAt(hexID(3), hexID(4), testOpID, 3))
+		fixture.entries = append(fixture.entries, completionEntries...)
 		_, err := validateFixture(t, fixture.storage(t), testSessionID)
 		wantCorruption(t, err)
 	})

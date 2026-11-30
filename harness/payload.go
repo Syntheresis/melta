@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/Syntheresis/melta/model"
@@ -109,15 +110,6 @@ func decodeEntryEnvelope(env Entry) error {
 		return validateOperationIdentity(env.OperationID, "envelope operation id")
 	}
 	return nil
-}
-
-// signalContent returns the contract-fixed model-visible content of one
-// signal kind.
-func signalContent(kind SignalKind) string {
-	if kind == SignalInterruption {
-		return signalInterruptionContent
-	}
-	return ""
 }
 
 // encodeInputEntry renders one input entry payload.
@@ -901,110 +893,79 @@ func validateToolResultEntry(v toolResultEntry) error {
 	return validateHookIdentities(v.HookIDs)
 }
 
-// encodeSignalEntry renders one signal entry payload directly from the
-// validated tagged value; its related-operation identity was validated as
-// part of that value.
-func encodeSignalEntry(v signalEntry) (json.RawMessage, error) {
-	if err := validateSignalEntry(v); err != nil {
-		return nil, invalidInput("signal entry: %v", err)
+// encodeBackgroundCompletionEntry renders one background completion entry
+// payload directly from the validated tagged value.
+func encodeBackgroundCompletionEntry(v backgroundCompletionEntry) (json.RawMessage, error) {
+	if err := validateBackgroundCompletionEntry(v); err != nil {
+		return nil, invalidInput("background completion entry: %v", err)
 	}
 	return json.Marshal(v)
 }
 
-// decodeSignalEntry reads one signal entry payload and enforces its agreement
-// with the addressed envelope identity.
-func decodeSignalEntry(env Entry) (signalEntry, error) {
+// decodeBackgroundCompletionEntry reads one background completion entry
+// payload and enforces its agreement with the addressed envelope identity.
+func decodeBackgroundCompletionEntry(env Entry) (backgroundCompletionEntry, error) {
 	if err := decodeEntryEnvelope(env); err != nil {
-		return signalEntry{}, err
+		return backgroundCompletionEntry{}, err
 	}
 	obj, err := decodePayloadObject(env.Payload)
 	if err != nil {
-		return signalEntry{}, err
+		return backgroundCompletionEntry{}, err
 	}
-	if err := rejectUnknownMembers(obj, "session_id", "entry_id", "operation_id", "signal", "related_operation", "related_member", "content"); err != nil {
-		return signalEntry{}, err
+	if err := rejectUnknownMembers(obj, "session_id", "entry_id", "operation_id", "id", "label", "content"); err != nil {
+		return backgroundCompletionEntry{}, err
 	}
 	sessionID, err := stringMember(obj, "session_id", true)
 	if err != nil {
-		return signalEntry{}, err
+		return backgroundCompletionEntry{}, err
 	}
 	entryID, err := stringMember(obj, "entry_id", true)
 	if err != nil {
-		return signalEntry{}, err
+		return backgroundCompletionEntry{}, err
 	}
 	operationID, err := optionalNonEmptyString(obj, "operation_id")
 	if err != nil {
-		return signalEntry{}, err
+		return backgroundCompletionEntry{}, err
 	}
-	signal, err := stringMember(obj, "signal", true)
+	id, err := stringMember(obj, "id", true)
 	if err != nil {
-		return signalEntry{}, err
+		return backgroundCompletionEntry{}, err
 	}
-	relatedOperationObj, err := objectMember(obj, "related_operation", false)
+	label, err := stringMember(obj, "label", true)
 	if err != nil {
-		return signalEntry{}, err
-	}
-	var related *operationRef
-	if relatedOperationObj != nil {
-		ref, err := decodeOperationRef(relatedOperationObj)
-		if err != nil {
-			return signalEntry{}, fmt.Errorf("member %q: %w", "related_operation", err)
-		}
-		related = &ref
-	}
-	relatedMemberObj, err := objectMember(obj, "related_member", false)
-	if err != nil {
-		return signalEntry{}, err
-	}
-	var member *relatedMember
-	if relatedMemberObj != nil {
-		if err := rejectUnknownMembers(relatedMemberObj, "kind", "id"); err != nil {
-			return signalEntry{}, fmt.Errorf("member %q: %w", "related_member", err)
-		}
-		kind, err := stringMember(relatedMemberObj, "kind", true)
-		if err != nil {
-			return signalEntry{}, fmt.Errorf("member %q: %w", "related_member", err)
-		}
-		id, err := stringMember(relatedMemberObj, "id", true)
-		if err != nil {
-			return signalEntry{}, fmt.Errorf("member %q: %w", "related_member", err)
-		}
-		member = &relatedMember{Kind: kind, ID: id}
+		return backgroundCompletionEntry{}, err
 	}
 	content, err := stringMember(obj, "content", true)
 	if err != nil {
-		return signalEntry{}, err
+		return backgroundCompletionEntry{}, err
 	}
 	if sessionID != env.SessionID {
-		return signalEntry{}, fmt.Errorf("payload session id %q does not agree with the envelope", sessionID)
+		return backgroundCompletionEntry{}, fmt.Errorf("payload session id %q does not agree with the envelope", sessionID)
 	}
 	if entryID != env.ID {
-		return signalEntry{}, fmt.Errorf("payload entry id %q does not agree with the envelope", entryID)
+		return backgroundCompletionEntry{}, fmt.Errorf("payload entry id %q does not agree with the envelope", entryID)
 	}
 	if operationID != env.OperationID {
-		return signalEntry{}, fmt.Errorf("payload operation id %q does not agree with the envelope", operationID)
+		return backgroundCompletionEntry{}, fmt.Errorf("payload operation id %q does not agree with the envelope", operationID)
 	}
-	v := signalEntry{
-		SessionID:        sessionID,
-		EntryID:          entryID,
-		OperationID:      operationID,
-		Signal:           SignalKind(signal),
-		RelatedOperation: related,
-		RelatedMember:    member,
-		Content:          content,
+	v := backgroundCompletionEntry{
+		SessionID:   sessionID,
+		EntryID:     entryID,
+		OperationID: operationID,
+		ID:          id,
+		Label:       label,
+		Content:     content,
 	}
-	if err := validateSignalEntry(v); err != nil {
-		return signalEntry{}, err
+	if err := validateBackgroundCompletionEntry(v); err != nil {
+		return backgroundCompletionEntry{}, err
 	}
 	return v, nil
 }
 
-// validateSignalEntry enforces the closed signal shape: the closed kind, the
-// kind's correlation rule, and the contract-fixed content for the fixed
-// kinds. A background_completion signal is always operationless and carries
-// its related background member instead; its content is bounded by the
-// producer, never re-validated here beyond non-emptiness.
-func validateSignalEntry(v signalEntry) error {
+// validateBackgroundCompletionEntry enforces the closed entry shape: durable
+// identities, a non-empty member identity, and a label that holds no newline
+// and at most 120 runes. Content may be empty.
+func validateBackgroundCompletionEntry(v backgroundCompletionEntry) error {
 	if err := validateHexID(v.SessionID, "session id"); err != nil {
 		return err
 	}
@@ -1016,50 +977,16 @@ func validateSignalEntry(v signalEntry) error {
 			return err
 		}
 	}
-	switch v.Signal {
-	case SignalInterruption:
-		if v.RelatedMember != nil {
-			return fmt.Errorf("signal kind %s must not carry related_member", v.Signal)
-		}
-		if v.RelatedOperation == nil {
-			return fmt.Errorf("signal kind %s requires related_operation", v.Signal)
-		}
-		if want := signalContent(v.Signal); v.Content != want {
-			return fmt.Errorf("signal content %q is not the fixed content of kind %s", v.Content, v.Signal)
-		}
-		if err := validateHexID(v.RelatedOperation.SessionID, "related operation session id"); err != nil {
-			return err
-		}
-		return validateOperationIdentity(v.RelatedOperation.OperationID, "related operation id")
-	case SignalBackgroundCompletion:
-		if v.OperationID != "" {
-			return fmt.Errorf("background_completion signal must not carry an operation identity")
-		}
-		if v.RelatedOperation != nil {
-			return fmt.Errorf("background_completion signal must not carry related_operation")
-		}
-		if v.RelatedMember == nil {
-			return fmt.Errorf("background_completion signal requires related_member")
-		}
-		switch v.RelatedMember.Kind {
-		case "session":
-			if err := validateHexID(v.RelatedMember.ID, "related member id"); err != nil {
-				return err
-			}
-		case "job":
-			if err := validateJobID(v.RelatedMember.ID, "related member id"); err != nil {
-				return err
-			}
-		default:
-			return fmt.Errorf("related member kind %q is not one of session or job", v.RelatedMember.Kind)
-		}
-		if v.Content == "" {
-			return errors.New("background_completion signal requires non-empty content")
-		}
-		return nil
-	default:
-		return fmt.Errorf("signal kind %q is not one of interruption or background_completion", v.Signal)
+	if v.ID == "" {
+		return errors.New("background completion id must be non-empty")
 	}
+	if strings.Contains(v.Label, "\n") {
+		return errors.New("background completion label must not contain a newline")
+	}
+	if utf8.RuneCountInString(v.Label) > 120 {
+		return fmt.Errorf("background completion label holds %d runes, more than 120", utf8.RuneCountInString(v.Label))
+	}
+	return nil
 }
 
 // encodeOperationSettlementEntry renders one operation-settlement entry
@@ -2397,7 +2324,8 @@ func decodeOperationAdmission(obj map[string]json.RawMessage) (OperationAdmissio
 		return OperationAdmission{}, err
 	}
 	// The message kind requires its present, validated admitted entry; the
-	// compact kind admits no input entry and requires the member absent.
+	// compact and background_completion kinds admit no input entry and require
+	// the member absent.
 	var admittedEntry EntryRef
 	switch RequestKind(requestKind) {
 	case RequestKindMessage:
@@ -2409,7 +2337,7 @@ func decodeOperationAdmission(obj map[string]json.RawMessage) (OperationAdmissio
 		if err != nil {
 			return OperationAdmission{}, fmt.Errorf("member %q: %w", "admitted_entry", err)
 		}
-	case RequestKindCompact:
+	case RequestKindCompact, RequestKindBackgroundCompletion:
 		if _, present := obj["admitted_entry"]; present {
 			return OperationAdmission{}, fmt.Errorf("member %q must be absent for request kind %q", "admitted_entry", requestKind)
 		}
@@ -2454,8 +2382,9 @@ func decodeOperationAdmission(obj map[string]json.RawMessage) (OperationAdmissio
 }
 
 // validateOperationAdmission enforces the closed admission shape: durable
-// identities, the message or compact request kind, the kind's admitted-entry
-// rule, non-empty Agent type, and a complete valid capture.
+// identities, the message, compact or background_completion request kind, the
+// kind's admitted-entry rule, non-empty Agent type, and a complete valid
+// capture.
 func validateOperationAdmission(v OperationAdmission) error {
 	if err := validateHexID(v.SessionID, "session id"); err != nil {
 		return err
@@ -2471,12 +2400,12 @@ func validateOperationAdmission(v OperationAdmission) error {
 		if err := validateHexID(v.AdmittedEntry.EntryID, "admitted entry id"); err != nil {
 			return err
 		}
-	case RequestKindCompact:
+	case RequestKindCompact, RequestKindBackgroundCompletion:
 		if v.AdmittedEntry != (EntryRef{}) {
-			return errors.New("compact operation admission carries an admitted entry")
+			return fmt.Errorf("%s operation admission carries an admitted entry", v.RequestKind)
 		}
 	default:
-		return fmt.Errorf("request kind %q is not one of %q or %q", v.RequestKind, RequestKindMessage, RequestKindCompact)
+		return fmt.Errorf("request kind %q is not one of %q, %q or %q", v.RequestKind, RequestKindMessage, RequestKindCompact, RequestKindBackgroundCompletion)
 	}
 	if _, err := v.Inputs.normalized(); err != nil {
 		return fmt.Errorf("inputs: %w", err)

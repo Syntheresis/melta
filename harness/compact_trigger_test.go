@@ -955,77 +955,12 @@ func TestCompactTriggerQuietSettlementStorageFailureReachesWait(t *testing.T) {
 	testassert.Equal(t, settlements, 1)
 }
 
-// TestModelEffectCompactBoundaryExcludesPostFreezeAppends proves the frozen
-// boundary against the live interleave: a valid entry appended while the
-// trigger's summary attempt is parked lands after the frozen snapshot, and the
-// committed boundary still names the freeze-time last projectable entry, so the
-// appended signal projects after the summary instead of being named as covered
-// and hidden. The post-freeze append is an explicit controlled canonical-signal
-// injection through the closed-delivery producer with the admitted fixture
-// member — the fixture tests that valid entry, not public background delivery
-// continuing a permanently closed execution.
-func TestModelEffectCompactBoundaryExcludesPostFreezeAppends(t *testing.T) {
-	capture := triggerUsageCapture(4)
-	seed := UsageCount{InputTokens: 13}
-	h, store, c, sessionID := seededTriggerHarness(t, capture, &seed)
-	seeded, err := store.ReadEntries(context.Background(), sessionID, 0)
-	testassert.NoError(t, err)
-	testassert.Require(t, len(seeded) == 2 && seeded[1].Kind == EntryAssistant, "seed entries = %+v, want the admitted input and the seed assistant", seeded)
-	arrived := make(chan struct{}, 1)
-	release := make(chan struct{})
-	var sent []model.Request
-	exec := purposeExecution(
-		func(ctx context.Context, r model.Request, _ model.Extra) (model.Stream, error) {
-			sent = append(sent, r)
-			return completedTurnStream(), nil
-		},
-		func(ctx context.Context, r model.Request, _ model.Extra) (model.Stream, error) {
-			arrived <- struct{}{}
-			<-release // the park: the freeze is past, the commit has not run
-			return summaryStream("summary one", model.Usage{}), nil
-		},
-	)
-	done := make(chan error, 1)
-	go func() { // a synchronous call would deadlock on the park
-		done <- runAutomaticMaintenance(t, h, c, exec)
-	}()
-	<-arrived
-	// The controlled stimulus: the admitted fixture member's canonical
-	// background_completion signal is injected through the closed-delivery
-	// producer while the summary is parked, then the member finishes.
-	member, err := admitLocked(h, c, memberSession, completionChildID)
-	testassert.NoError(t, err)
-	{
-		err := h.deliverClosedCompletion(c, completionMember(member), "Task completed.", nil)
-		testassert.NoError(t, err)
-		h.finishBackgroundMember(c, member)
-	}
-	signals := storedSignals(t, store, sessionID)
-	testassert.Equal(t, len(signals), 1)
-	testassert.Require(t, signals[0].OperationID == "" && signals[0].RelatedMember != nil && signals[0].RelatedMember.Kind == "session" && signals[0].RelatedMember.ID == completionChildID && signals[0].Content == "Task completed.", "committed signal = %+v, want the operationless child-member completion", signals[0])
-	close(release)
-	testassert.NoError(t, <-done)
-	graph, err := validateFixture(t, store, sessionID)
-	testassert.NoError(t, err)
-	comp := compactedEntryOf(t, graph)
-	testassert.Equal(t, comp.BoundaryEntryID, seeded[1].ID)
-	// The rebuilt request carried the appended signal after the summary.
-	testassert.Equal(t, len(sent), 1)
-	sentMsgs := sent[0].Messages
-	testassert.Require(t, len(sentMsgs) == 3 && sentMsgs[0].Role == model.RoleSystem && sentMsgs[1].Role == model.RoleAssistant && sentMsgs[1].Source == testCompactCapture().Model && sentMsgs[2].Role == model.RoleUser && sentMsgs[2].TextContent() == "<system-signal>Task completed.</system-signal>", "rebuilt request = %+v, want the system message, the summary, and the wrapped post-freeze signal", sentMsgs)
-	// The post-commit projection keeps the signal visible after the
-	// summary, ahead of the turn the settled request committed.
-	after, err := h.projectContext(c, testOpID)
-	testassert.NoError(t, err)
-	testassert.Require(t, len(after) == 4 && after[0].Role == model.RoleSystem && after[1].Role == model.RoleAssistant && after[1].Source == testCompactCapture().Model && after[1].TextContent() == "[Previous conversation summary]\n\nsummary one\n\n[End of summary. Continue from here.]" && after[2].Role == model.RoleUser && after[2].TextContent() == "<system-signal>Task completed.</system-signal>" && after[3].TextContent() == "done", "post-commit projection = %+v, want the system message, the summary, the wrapped post-freeze signal and the settled turn", after)
-}
-
 // TestModelEffectCompactTriggerFullInputCommitAttributesUsage is the
 // full-input commit observation the deleted rolling rows carried. One prior
 // Operation of the session settles as interruption before any model attempt,
-// committing its input and interruption signal; the rich tool call and
-// complete result follow, then the refusal turn. The ordinary manual compact
-// then receives the complete ordered frozen input exactly once; the expected
+// committing its input; the rich tool call and complete result follow, then
+// the refusal turn. The ordinary manual compact then receives the complete
+// ordered frozen input exactly once; the expected
 // serialized lines are independently authored (not recomputed by the
 // serializer the producer uses), including the raw tool-call argument bytes,
 // and the one response's reported usage lands on the Operation-owned
@@ -1094,16 +1029,12 @@ func TestModelEffectCompactTriggerFullInputCommitAttributesUsage(t *testing.T) {
 	graph, err := validateFixture(t, store, sessionID)
 	testassert.NoError(t, err)
 	var assistants int
-	var signals int
 	for i := range graph.Entries {
 		if graph.Entries[i].Assistant != nil {
 			assistants++
 		}
-		if graph.Entries[i].Signal != nil {
-			signals++
-		}
 	}
-	testassert.Require(t, assistants == 2 && signals == 1, "produced rich history = %d assistants, %d signals, want the rich and refusal turns beside the interruption signal", assistants, signals)
+	testassert.Require(t, assistants == 2, "produced rich history = %d assistants, want the rich and refusal turns", assistants)
 
 	testassert.NoError(t, runManualCompact(t, h, c, sessionID, "compact-1"))
 	testassert.Equal(t, len(requests), 1)
@@ -1174,11 +1105,10 @@ type compactPieceWirePart struct {
 	OpaqueWireType string
 }
 
-// wantRichPieceLines is the expected wire shape of the rich prefix's six
+// wantRichPieceLines is the expected wire shape of the rich prefix's five
 // serialized lines, in conversation order.
 var wantRichPieceLines = []compactPieceWireLine{
 	{Role: "user", Content: []compactPieceWirePart{{Kind: "text", Text: "interrupted question"}}},
-	{Role: "user", Content: []compactPieceWirePart{{Kind: "text", Text: "<system-signal>Operation interrupted.</system-signal>"}}},
 	{Role: "user", Content: []compactPieceWirePart{{Kind: "text", Text: "question one"}}},
 	{Role: "assistant", Content: []compactPieceWirePart{
 		{Kind: "text", Text: "working"},

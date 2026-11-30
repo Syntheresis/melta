@@ -213,7 +213,7 @@ func (scope *nativeCallScope) sessionService(ctx context.Context, method string,
 		launched, err := h.LaunchChildSession(ctx, harness.LaunchChildRequest{
 			ParentSessionID: scope.session.SessionID, ExtensionID: scope.activation.id,
 			OperationID: operationID, Inputs: start.Inputs, ExtensionState: states,
-			Content: start.Input, Report: start.Report, OutputLimit: start.OutputLimit,
+			Content: start.Input, Label: start.Label, Report: start.Report, OutputLimit: start.OutputLimit,
 		})
 		value, marshalErr := json.Marshal(struct {
 			SessionID string `json:"session_id"`

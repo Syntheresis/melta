@@ -11,7 +11,7 @@ import (
 )
 
 // APIVersion is the exact activation authoring contract version.
-const APIVersion = "10"
+const APIVersion = "11"
 
 // Manifest is the metadata available before an extension is activated.
 type Manifest struct {
@@ -225,6 +225,7 @@ type SessionStart struct {
 	Inputs       harness.SessionInputs
 	InitialState harness.SessionStateValue
 	Input        []model.ContentPart
+	Label        string
 	Report       bool
 	OutputLimit  int
 }

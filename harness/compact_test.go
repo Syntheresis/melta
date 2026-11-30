@@ -362,14 +362,9 @@ func TestCompactModelEffectSettlements(t *testing.T) {
 		testassert.NoError(t, gerr)
 		settlement := settlementEntryOfOperation(t, graph, "compact-1")
 		testassert.Require(t, settlement.Status == OperationInterruption && settlement.Detail == executionInterruptedDetail && settlement.CompactionUsage, "settlement entry = %+v, want the interruption terminal; settlement compaction_usage = false, want the compact effect's interruption provenance marked", settlement)
-		var signals int
 		for i := range graph.Entries {
 			testassert.Require(t, graph.Entries[i].Compaction == nil, "compaction entry committed on an interrupted path")
-			if graph.Entries[i].Signal != nil {
-				signals++
-			}
 		}
-		testassert.Equal(t, signals, 1)
 	})
 
 	t.Run("refusal-only completed output is carried to the folding stage", func(t *testing.T) {
@@ -452,14 +447,9 @@ func TestRunCompactionCanceledBeforeRunSettlesInterruption(t *testing.T) {
 	testassert.NoError(t, gerr)
 	settlement := settlementEntryOfOperation(t, graph, "compact-1")
 	testassert.Require(t, settlement.Status == OperationInterruption && settlement.Detail == executionInterruptedDetail && (settlement.Model == nil && settlement.Usage == nil) && settlement.CompactionUsage, "settlement entry = %+v, want the run's interruption terminal; settlement entry = %+v, want no usage on the never-run compaction; settlement compaction_usage = false, want the direct interruption settlement marked", settlement, settlement)
-	var signals int
 	for i := range graph.Entries {
 		testassert.Require(t, graph.Entries[i].Compaction == nil, "compaction entry committed on a failure path")
-		if graph.Entries[i].Signal != nil {
-			signals++
-		}
 	}
-	testassert.Equal(t, signals, 1)
 }
 
 // TestRunCompactionCanceledAfterSummarySettlesInterruption proves the

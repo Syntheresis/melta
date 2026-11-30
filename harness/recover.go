@@ -19,14 +19,13 @@ const recoveryInterruptedDetail = "Operation interrupted by Runtime loss."
 // running Operation one transaction re-reads and decodes the current
 // registers and performs the complete terminal interruption through the same
 // commitTerminalSettlement helper live settlement uses: an interrupted tool
-// result under every unresolved reservation, exactly one interruption
-// signal, the Operation settlement consuming an active model effect's
-// reserved identity when no assistant payload exists (process loss retained
-// none) or a fresh identity otherwise, the terminal Operation, and the
-// cleared Session current Operation. It starts no Agent, preparation, model,
-// tool, hook, child, Job, or replacement admission, and performs no replay,
-// repair, or truncation; a second run finds no running Operation and writes
-// nothing.
+// result under every unresolved reservation, the Operation settlement
+// consuming an active model effect's reserved identity when no assistant
+// payload exists (process loss retained none) or a fresh identity otherwise,
+// the terminal Operation, and the cleared Session current Operation. It
+// starts no Agent, preparation, model, tool, hook, child, Job, or
+// replacement admission, and performs no replay, repair, or truncation; a
+// second run finds no running Operation and writes nothing.
 func Recover(ctx context.Context, store Storage) error {
 	if store == nil {
 		return invalidInput("recovery requires non-nil storage")

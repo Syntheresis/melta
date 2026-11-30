@@ -585,7 +585,7 @@ func validEntryKind(kind harness.EntryKind) bool {
 	case harness.EntryInput,
 		harness.EntryAssistant,
 		harness.EntryToolResult,
-		harness.EntrySignal,
+		harness.EntryBackgroundCompletion,
 		harness.EntryCompaction,
 		harness.EntryOperationSettlement:
 		return true

@@ -822,7 +822,7 @@ describe('SessionReader malformed, foreign and incomparable revisions', () => {
     harness.hydrationMock
       .mockResolvedValueOnce(okRead(hydration(revision('1'), range(1, 5), 'c1')))
       .mockResolvedValueOnce(okRead(hydration(revision('2'), range(7, 10), 'c2')));
-    harness.historyMock.mockResolvedValueOnce(okRead(page(revision('2'), [{ item_id: '', kind: 'signal', committed_at: '0', subtype: 'interruption', content: 'x' } as ConversationItem], null)));
+    harness.historyMock.mockResolvedValueOnce(okRead(page(revision('2'), [{ item_id: '', kind: 'background_completion', committed_at: '0', id: 'x', label: 'y', content: 'x' } as ConversationItem], null)));
     await harness.refresh();
     await harness.refresh();
     expect(harness.repairMock).toHaveBeenCalledOnce();

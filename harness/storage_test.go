@@ -14,12 +14,12 @@ import (
 // TestClosedKinds proves every entry and register kind constant carries its exact contract string and that no constant collapses onto a sibling or the zero value, so the kind set stays closed to the declared non-zero values.
 func TestClosedKinds(t *testing.T) {
 	entryKinds := map[harness.EntryKind]string{
-		harness.EntryInput:               "input",
-		harness.EntryAssistant:           "assistant",
-		harness.EntryToolResult:          "tool_result",
-		harness.EntrySignal:              "signal",
-		harness.EntryCompaction:          "context_checkpoint",
-		harness.EntryOperationSettlement: "operation_settlement",
+		harness.EntryInput:                "input",
+		harness.EntryAssistant:            "assistant",
+		harness.EntryToolResult:           "tool_result",
+		harness.EntryBackgroundCompletion: "background_completion",
+		harness.EntryCompaction:           "context_checkpoint",
+		harness.EntryOperationSettlement:  "operation_settlement",
 	}
 	testassert.Equal(t, len(entryKinds), 6)
 	for kind, want := range entryKinds {

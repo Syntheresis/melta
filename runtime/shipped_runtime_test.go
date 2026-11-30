@@ -147,30 +147,24 @@ func shippedAwaitCheckpoint(t *testing.T, ctx context.Context, client *protocol.
 	}
 }
 
-// shippedAwaitRuntimeInput waits for one runtime-origin input carrying the
-// given report text and returns its text.
-func shippedAwaitRuntimeInput(t *testing.T, ctx context.Context, client *protocol.ClientWithResponses, sessionID, want string) string {
+// shippedAwaitCompletion waits for one background completion item carrying the
+// given report text and returns its content.
+func shippedAwaitCompletion(t *testing.T, ctx context.Context, client *protocol.ClientWithResponses, sessionID, want string) string {
 	t.Helper()
 	deadline := time.Now().Add(30 * time.Second)
 	for {
 		hydration := shippedHydrate(t, ctx, client, sessionID)
 		for _, item := range hydration.Conversation.Items {
 			kind, err := item.Discriminator()
-			if err != nil || kind != "input" {
+			if err != nil || kind != "background_completion" {
 				continue
 			}
-			input, err := item.AsInputItem()
-			if err != nil || input.Origin != protocol.InputOriginRuntime {
-				continue
-			}
-			for _, part := range input.Content {
-				text, err := part.AsTextPart()
-				if err == nil && text.Text == want {
-					return text.Text
-				}
+			completion, err := item.AsBackgroundCompletionItem()
+			if err == nil && completion.Content == want {
+				return completion.Content
 			}
 		}
-		testassert.Require(t, !time.Now().After(deadline), "Session %s never recorded the runtime report %q", sessionID, want)
+		testassert.Require(t, !time.Now().After(deadline), "Session %s never recorded the completion report %q", sessionID, want)
 		time.Sleep(10 * time.Millisecond)
 	}
 }
@@ -468,8 +462,8 @@ func TestShippedRuntimeAgentsOnly(t *testing.T) {
 	testassert.Require(t, call.Name == "task" && call.Status != nil && *call.Status == protocol.ToolCallStatusSuccess && call.Content != nil && strings.Contains(*call.Content, childID), "task call = %+v, want a settled success naming the owned Session %s", call, childID)
 
 	release()
-	want := "Session " + childID + ": success\nchild report"
-	testassert.Equal(t, shippedAwaitRuntimeInput(t, ctx, client, parentID, want), want)
+	want := "child report"
+	testassert.Equal(t, shippedAwaitCompletion(t, ctx, client, parentID, want), want)
 }
 
 // TestShippedRuntimeAdaptationOnly proves the shipped Adaptation extension

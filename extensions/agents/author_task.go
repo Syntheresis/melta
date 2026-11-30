@@ -54,7 +54,7 @@ func (t authorTask) run(ctx context.Context, call extension.ToolCall) (extension
 	}{definition.Name})
 	id, err := call.StartSession(ctx, extension.SessionStart{
 		InitialState: state, Input: []model.ContentPart{{Kind: model.PartText, Text: *args.Prompt}},
-		Report: true, OutputLimit: t.settings.MaxOutputBytes,
+		Label: *args.Prompt, Report: true, OutputLimit: t.settings.MaxOutputBytes,
 	})
 	if err != nil {
 		if id != "" {
