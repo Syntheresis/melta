@@ -295,14 +295,14 @@ func (t *graphTx) DeleteSession(sessionID string) error {
 // testEntry is one fixture entry: the envelope identity plus exactly one
 // typed payload to encode, or a raw payload override for corruption.
 type testEntry struct {
-	env         Entry
-	input       *inputEntry
-	assistant   *assistantEntry
+	env                  Entry
+	input                *inputEntry
+	assistant            *assistantEntry
 	toolResult           *toolResultEntry
 	backgroundCompletion *backgroundCompletionEntry
 	settlement           *operationSettlementEntry
-	compaction  *contextCheckpointEntry
-	rawOverride json.RawMessage
+	compaction           *contextCheckpointEntry
+	rawOverride          json.RawMessage
 }
 
 // testGraph assembles one Session fixture and encodes it into graphStorage

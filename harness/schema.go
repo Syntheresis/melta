@@ -566,13 +566,13 @@ type contextCheckpointEntry struct {
 // Exported aliases of the validated entry payloads: the HistoryFact union
 // exposes these exact structs, their JSON tags, and their nested members.
 type (
-	InputEntry               = inputEntry
-	AssistantEntry           = assistantEntry
-	ToolResultEntry          = toolResultEntry
+	InputEntry                = inputEntry
+	AssistantEntry            = assistantEntry
+	ToolResultEntry           = toolResultEntry
 	BackgroundCompletionEntry = backgroundCompletionEntry
-	OperationSettlementEntry = operationSettlementEntry
-	ContextCheckpointEntry   = contextCheckpointEntry
-	MaintenanceFact          = maintenanceFact
-	ToolCallRecord           = toolCallRecord
-	OperationRef             = operationRef
+	OperationSettlementEntry  = operationSettlementEntry
+	ContextCheckpointEntry    = contextCheckpointEntry
+	MaintenanceFact           = maintenanceFact
+	ToolCallRecord            = toolCallRecord
+	OperationRef              = operationRef
 )
