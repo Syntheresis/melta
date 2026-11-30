@@ -504,8 +504,8 @@
    "id": "item-assistant"
   },
   {
-   "name": "signal_variant_id",
-   "item": "{\"item_id\":\"item-signal\",\"kind\":\"signal\",\"committed_at\":\"2026-01-02T03:04:05Z\",\"subtype\":\"interruption\",\"content\":\"stopped\"}",
+   "name": "background_completion_variant_id",
+   "item": "{\"item_id\":\"item-signal\",\"kind\":\"background_completion\",\"committed_at\":\"2026-01-02T03:04:05Z\",\"id\":\"child-1\",\"label\":\"child\",\"content\":\"stopped\"}",
    "id": "item-signal"
   },
   {

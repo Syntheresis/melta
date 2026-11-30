@@ -175,6 +175,7 @@ func launchChildThroughRuntime(t *testing.T, r *Melta, parent, operationID strin
 			Content:         []model.ContentPart{{Kind: model.PartText, Text: "child work"}},
 			OperationID:     operationID,
 			ExtensionID:     "test.extension",
+			Label:           "child work",
 			OutputLimit:     4096,
 			Report:          true,
 		})
@@ -327,6 +328,21 @@ func TestProjectionOperationActiveAndTerminal(t *testing.T) {
 		settled := projectOperation(record)
 		testassert.Require(t, settled.Status == protocol.OperationStatusSuccess && settled.SettledAt != nil && settled.Detail == nil, "settled projection = %+v, want success with a settlement time and no detail", settled)
 		testassert.Require(t, settled.AdmittedAt.Equal(record.Admission.AdmittedAt), "settled admitted_at drifted from the register admission")
+
+		// A completion's own Operation projects the background_completion
+		// request kind.
+		var completionID string
+		testassert.NoError(t, r.withHarness(context.Background(), func(ctx context.Context, h *harness.Harness) error {
+			return h.StartJob(ctx, session, "0a1b2c3d", func(_ context.Context, id string) error {
+				completionID = id
+				return nil
+			})
+		}))
+		testassert.NoError(t, r.withHarness(context.Background(), func(ctx context.Context, h *harness.Harness) error {
+			return h.DeliverBackgroundCompletion(ctx, session, completionID, harness.BackgroundCompletion{ID: "0a1b2c3d", Label: "job", Content: "report"})
+		}))
+		completion := projectOperation(awaitOperation(t, r, session, completionID, harness.OperationSuccess))
+		testassert.Require(t, completion.RequestKind == protocol.OperationRequestKindBackgroundCompletion, "completion projection = %+v, want the background_completion request kind", completion)
 
 		// The interrupted terminal requires its diagnostic detail, on a fresh
 		// Session: the terminal cleanup of the settled row does not imply the

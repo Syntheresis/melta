@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Syntheresis/melta/harness"
 	"github.com/Syntheresis/melta/internal/cmdoutput"
 	"github.com/Syntheresis/melta/internal/testassert"
 	"github.com/Syntheresis/melta/model"
@@ -12,7 +13,7 @@ import (
 
 type cancelledBackground struct{}
 
-func (cancelledBackground) StartJob(ctx context.Context, _ string, _ func(context.Context, func(string) error) error) error {
+func (cancelledBackground) StartJob(ctx context.Context, _ string, _ func(context.Context, func(harness.BackgroundCompletion) error) error) error {
 	return ctx.Err()
 }
 

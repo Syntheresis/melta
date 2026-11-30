@@ -390,7 +390,7 @@ func TestSteeringAdmitsHeadsInFIFOOrder(t *testing.T) {
 	graph, err := validateFixture(t, store, session)
 	testassert.NoError(t, err)
 	for _, entry := range graph.Entries {
-		testassert.Require(t, entry.Signal == nil, "entry %s added a signal behind a boundary exit", entry.Envelope.ID)
+		testassert.Require(t, entry.BackgroundCompletion == nil, "entry %s added a background completion behind a boundary exit", entry.Envelope.ID)
 	}
 }
 
@@ -656,7 +656,7 @@ func TestBufferedItemFailureIsFinal(t *testing.T) {
 		})
 	}
 
-	t.Run("completion preparation refusal records the signal and advances", func(t *testing.T) {
+	t.Run("completion preparation refusal drops the buffered completion and advances", func(t *testing.T) {
 		store := emptyStore(t)
 		script := newModelScript()
 		script.gate = make(chan struct{})
@@ -687,7 +687,7 @@ func TestBufferedItemFailureIsFinal(t *testing.T) {
 		}
 		<-script.arrived // turn-1 is parked at its boundary
 		{
-			err := h.DeliverBackgroundCompletion(context.Background(), session, member.completionID, "buffered report")
+			err := h.DeliverBackgroundCompletion(context.Background(), session, member.completionID, BackgroundCompletion{ID: completionChildID, Label: "child", Content: "buffered report"})
 			testassert.NoError(t, err)
 		}
 		waitMemberDone(t, member) // the handoff ends the membership while the report is buffered
@@ -695,8 +695,7 @@ func TestBufferedItemFailureIsFinal(t *testing.T) {
 		watch.next()              // turn-1's settlement
 		awaitHarnessQuiet(t, h, session)
 
-		signals := storedSignals(t, store, session)
-		testassert.Require(t, len(signals) == 1 && signals[0].RelatedMember != nil && signals[0].RelatedMember.Kind == "session" && signals[0].RelatedMember.ID == completionChildID && signals[0].Content == "buffered report", "committed signals = %+v, want the buffered completion's operationless record", signals)
+		testassert.Require(t, len(storedCompletions(t, store, session)) == 0, "the refused buffered completion committed a record")
 		testassert.Require(t, !storedOperationExists(store, session, member.completionID), "the refused buffered completion admitted an Operation")
 		c.mu.Lock()
 		buffers := len(c.steering) + len(c.queued)
@@ -704,7 +703,7 @@ func TestBufferedItemFailureIsFinal(t *testing.T) {
 		testassert.Equal(t, buffers, 0)
 	})
 
-	t.Run("completion publication failure is latched with no signal", func(t *testing.T) {
+	t.Run("completion publication failure is latched and dropped", func(t *testing.T) {
 		cases := []struct {
 			name        string
 			err         error
@@ -731,14 +730,14 @@ func TestBufferedItemFailureIsFinal(t *testing.T) {
 				}
 				<-script.arrived // turn-1 is parked at its boundary
 				{
-					err := h.DeliverBackgroundCompletion(context.Background(), session, member.completionID, "buffered report")
+					err := h.DeliverBackgroundCompletion(context.Background(), session, member.completionID, BackgroundCompletion{ID: completionChildID, Label: "child", Content: "buffered report"})
 					testassert.NoError(t, err)
 				}
 				waitMemberDone(t, member)
-				// The drain's completion admission fails at its input
-				// publication with a supported latch outcome.
+				// The drain's completion admission fails at its completion
+				// entry publication with a supported latch outcome.
 				store.entryHook = func(draft EntryDraft) error {
-					if draft.Kind == EntryInput && draft.OperationID == member.completionID {
+					if draft.Kind == EntryBackgroundCompletion && draft.OperationID == member.completionID {
 						return tc.err
 					}
 					return nil
@@ -747,7 +746,7 @@ func TestBufferedItemFailureIsFinal(t *testing.T) {
 				awaitHarnessQuiet(t, h, session)
 				store.entryHook = nil
 
-				testassert.Require(t, len(storedSignals(t, store, session)) == 0, "a failed publication committed a fallback signal")
+				testassert.Require(t, len(storedCompletions(t, store, session)) == 0, "a failed publication committed a completion")
 				testassert.Require(t, !storedOperationExists(store, session, member.completionID), "the failed publication admitted an Operation")
 				c.mu.Lock()
 				buffers := len(c.steering) + len(c.queued)
@@ -765,7 +764,7 @@ func TestBufferedItemFailureIsFinal(t *testing.T) {
 		}
 	})
 
-	t.Run("completion refusal records the signal and advances", func(t *testing.T) {
+	t.Run("completion refusal drops the buffered completion and advances", func(t *testing.T) {
 		store := emptyStore(t)
 		script := newModelScript()
 		script.gate = make(chan struct{})
@@ -782,7 +781,7 @@ func TestBufferedItemFailureIsFinal(t *testing.T) {
 		}
 		<-script.arrived // turn-1 is parked at its boundary
 		{
-			err := h.DeliverBackgroundCompletion(context.Background(), session, member.completionID, "buffered report")
+			err := h.DeliverBackgroundCompletion(context.Background(), session, member.completionID, BackgroundCompletion{ID: completionChildID, Label: "child", Content: "buffered report"})
 			testassert.NoError(t, err)
 		}
 		waitMemberDone(t, member) // the handoff ends the membership while the report is buffered
@@ -794,8 +793,7 @@ func TestBufferedItemFailureIsFinal(t *testing.T) {
 		watch.next()         // turn-1's settlement
 		awaitHarnessQuiet(t, h, session)
 
-		signals := storedSignals(t, store, session)
-		testassert.Require(t, len(signals) == 1 && signals[0].RelatedMember != nil && signals[0].RelatedMember.Kind == "session" && signals[0].RelatedMember.ID == completionChildID && signals[0].Content == "buffered report", "committed signals = %+v, want the buffered completion's operationless record", signals)
+		testassert.Require(t, len(storedCompletions(t, store, session)) == 0, "the refused buffered completion committed a record")
 		testassert.Require(t, !storedOperationExists(store, session, member.completionID), "the refused buffered completion admitted an Operation")
 		testassert.Require(t, !storedOperationExists(store, session, "turn-2"), "the ordinary queued item admitted an Operation")
 		c.mu.Lock()
@@ -849,7 +847,7 @@ func TestBufferedReportDiscardedBeforeRefusal(t *testing.T) {
 	jobMember, err := admitLocked(h, childC, memberJob, jobFixtureID)
 	testassert.NoError(t, err)
 	{
-		err := h.DeliverBackgroundCompletion(context.Background(), child, jobMember.completionID, "discarded report")
+		err := h.DeliverBackgroundCompletion(context.Background(), child, jobMember.completionID, BackgroundCompletion{ID: jobFixtureID, Label: "job", Content: "discarded report"})
 		testassert.NoError(t, err)
 	}
 	waitMemberDone(t, jobMember) // the handoff buffers the report under the running child
@@ -876,12 +874,11 @@ func TestBufferedReportDiscardedBeforeRefusal(t *testing.T) {
 	}
 
 	// The discarded report never reappeared; the child's own settled report
-	// still reaches the root and is refused as its own operationless signal.
-	testassert.Require(t, len(storedSignals(t, store, child)) == 0, "discarded report signals = %+v, want none", storedSignals(t, store, child))
+	// reaches the root, whose preparation is refused, so it is dropped and
+	// commits nothing.
+	testassert.Require(t, len(storedCompletions(t, store, child)) == 0, "discarded report completions = %+v, want none", storedCompletions(t, store, child))
 	testassert.Require(t, !storedOperationExists(store, child, jobMember.completionID), "the discarded report admitted an Operation")
-	rootSignals := storedSignals(t, store, root)
-	want := "Session " + child + ": success\ndone"
-	testassert.Require(t, len(rootSignals) == 1 && rootSignals[0].RelatedMember != nil && rootSignals[0].RelatedMember.Kind == "session" && rootSignals[0].RelatedMember.ID == child && rootSignals[0].Content == want, "root signals = %+v, want the child's own settled report %q", rootSignals, want)
+	testassert.Require(t, len(storedCompletions(t, store, root)) == 0, "root completions = %+v, want the refused child report dropped", storedCompletions(t, store, root))
 	{
 		rootC := cachedCoordinator(t, h, root)
 		rootC.mu.Lock()

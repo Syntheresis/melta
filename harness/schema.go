@@ -21,8 +21,9 @@ const (
 type RequestKind string
 
 const (
-	RequestKindMessage RequestKind = "message"
-	RequestKindCompact RequestKind = "compact"
+	RequestKindMessage              RequestKind = "message"
+	RequestKindCompact              RequestKind = "compact"
+	RequestKindBackgroundCompletion RequestKind = "background_completion"
 )
 
 // InputOrigin is the closed origin of one admitted input entry.
@@ -72,29 +73,18 @@ const (
 	EffectTool  EffectKind = "tool"
 )
 
-// SignalKind is the closed kind of one durable signal entry. The signal kind
-// fixes the entry's model-visible content exactly.
-type SignalKind string
-
-const (
-	SignalInterruption SignalKind = "interruption"
-
-	// SignalBackgroundCompletion records one background member's completion.
-	// Its content is the producer-bounded completion text, not a fixed
-	// contract string, and its envelope is always operationless.
-	SignalBackgroundCompletion SignalKind = "background_completion"
-)
-
-// Fixed signal contents, one per signal kind. The model-visible wording of a
-// durable signal is contract, not free producer text.
-const (
-	signalInterruptionContent = "Operation interrupted."
-)
-
 // EntryRef addresses one committed entry of one Session.
 type EntryRef struct {
 	SessionID string `json:"session_id"`
 	EntryID   string `json:"entry_id"`
+}
+
+// BackgroundCompletion is one background member's completion as delivered to
+// its owning Session: the member identity, its label, and its content.
+type BackgroundCompletion struct {
+	ID      string
+	Label   string
+	Content string
 }
 
 // HookIdentity is one recorded extension hook contribution: the owning
@@ -493,26 +483,16 @@ type toolResultEntry struct {
 	RefusedBy           *HookIdentity          `json:"refused_by,omitempty"`
 }
 
-// relatedMember addresses the background member whose completion one
-// background_completion signal records. It is informational history, never
-// resolved across Sessions.
-type relatedMember struct {
-	Kind string `json:"kind"`
-	ID   string `json:"id"`
-}
-
-// signalEntry is one durable control signal. Its related source Operation is
-// typed history: informational in a copied fork prefix, resolving inside the
-// owning Session otherwise. A background_completion signal instead carries a
-// related background member and no Operation at all.
-type signalEntry struct {
-	SessionID        string         `json:"session_id"`
-	EntryID          string         `json:"entry_id"`
-	OperationID      string         `json:"operation_id,omitempty"`
-	Signal           SignalKind     `json:"signal"`
-	RelatedOperation *operationRef  `json:"related_operation,omitempty"`
-	RelatedMember    *relatedMember `json:"related_member,omitempty"`
-	Content          string         `json:"content"`
+// backgroundCompletionEntry is one durable background member completion. It is
+// owned by the background_completion Operation it starts; an independently
+// copied fork-prefix entry omits the owning Operation identity.
+type backgroundCompletionEntry struct {
+	SessionID   string `json:"session_id"`
+	EntryID     string `json:"entry_id"`
+	OperationID string `json:"operation_id,omitempty"`
+	ID          string `json:"id"`
+	Label       string `json:"label"`
+	Content     string `json:"content"`
 }
 
 // maintenanceFact is one ordered maintenance procedure fact: the producer's
@@ -589,11 +569,10 @@ type (
 	InputEntry               = inputEntry
 	AssistantEntry           = assistantEntry
 	ToolResultEntry          = toolResultEntry
-	SignalEntry              = signalEntry
+	BackgroundCompletionEntry = backgroundCompletionEntry
 	OperationSettlementEntry = operationSettlementEntry
 	ContextCheckpointEntry   = contextCheckpointEntry
 	MaintenanceFact          = maintenanceFact
 	ToolCallRecord           = toolCallRecord
-	RelatedMember            = relatedMember
 	OperationRef             = operationRef
 )

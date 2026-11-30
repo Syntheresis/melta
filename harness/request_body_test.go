@@ -253,7 +253,7 @@ func TestPartialCutRequestEvidenceIncludesPreCheckpointSignal(t *testing.T) {
 		Run: func(_ context.Context, input RequestHookInput) (RequestConsequence, error) {
 			checkpoint := len(validCompactionEntry(testOpID).Messages)
 			preCheckpoint := checkpoint + 1
-			testassert.Require(t, strings.Contains(input.Messages[preCheckpoint].TextContent(), fixture.entries[2].signal.Content),
+			testassert.Require(t, strings.Contains(input.Messages[preCheckpoint].TextContent(), fixture.entries[2].assistant.Content[0].Text),
 				"pre-checkpoint signal missing from frozen request: %+v", input.Messages)
 			last := len(input.Messages) - 1
 			return RequestConsequence{Edits: []RequestMessageEdit{{Position: &last}, {Position: &checkpoint}, {Position: &preCheckpoint, Content: admissionContent("signal edited")}}}, nil

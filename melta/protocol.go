@@ -33,7 +33,7 @@ func (r *Melta) Health(ctx context.Context, c Caller) (protocol.Health, error) {
 	if err := r.authorize(c, ctx, nil, harnessScope); err != nil {
 		return protocol.Health{}, err
 	}
-	return protocol.Health{InstanceId: r.instance, ProtocolVersion: protocol.N25}, nil
+	return protocol.Health{InstanceId: r.instance, ProtocolVersion: protocol.N26}, nil
 }
 
 // ListSessions projects Session headers under one required workspace and
@@ -298,8 +298,8 @@ func projectConversationItem(sessionID string, fact harness.HistoryFact, results
 			return nil, assistantErr
 		}
 		err = item.FromAssistantItem(assistant)
-	case harness.EntrySignal:
-		err = item.FromSignalItem(projectSignalItem(id, fact))
+	case harness.EntryBackgroundCompletion:
+		err = item.FromBackgroundCompletionItem(projectBackgroundCompletionItem(id, fact))
 	case harness.EntryCompaction:
 		messages, messageErr := projectMessages(fact.Checkpoint.Messages)
 		if messageErr != nil {
@@ -429,21 +429,17 @@ func projectToolCall(call harness.ToolCallRecord, results map[string]harness.Too
 	return view, nil
 }
 
-// projectSignalItem maps one validated signal entry to its generated item
-// under its already-derived stable identity. The subtype comes from the typed
-// payload kind, never from content matching.
-func projectSignalItem(id string, fact harness.HistoryFact) protocol.SignalItem {
-	item := protocol.SignalItem{
+// projectBackgroundCompletionItem maps one validated background completion
+// entry to its generated item under its already-derived stable identity.
+func projectBackgroundCompletionItem(id string, fact harness.HistoryFact) protocol.BackgroundCompletionItem {
+	return protocol.BackgroundCompletionItem{
 		ItemId:      id,
 		CommittedAt: fact.CommittedAt.UTC(),
 		OperationId: optionalIdentity(fact.OperationID),
-		Subtype:     protocol.SignalItemSubtype(fact.Signal.Signal),
-		Content:     fact.Signal.Content,
+		Id:          fact.BackgroundCompletion.ID,
+		Label:       fact.BackgroundCompletion.Label,
+		Content:     fact.BackgroundCompletion.Content,
 	}
-	if member := fact.Signal.RelatedMember; member != nil {
-		item.RelatedMember = &protocol.BackgroundMember{Kind: protocol.BackgroundMemberKind(member.Kind), Id: member.ID}
-	}
-	return item
 }
 
 // projectMessages maps one validated checkpoint message list to its
@@ -575,7 +571,7 @@ func decodeHistoryCursor(raw, sessionID string) (historyCursor, error) {
 // assistant item instead.
 func headerFormsItem(kind harness.EntryKind) bool {
 	switch kind {
-	case harness.EntryInput, harness.EntryAssistant, harness.EntrySignal,
+	case harness.EntryInput, harness.EntryAssistant, harness.EntryBackgroundCompletion,
 		harness.EntryCompaction, harness.EntryOperationSettlement:
 		return true
 	default:

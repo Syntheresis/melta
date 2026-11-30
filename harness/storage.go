@@ -16,12 +16,12 @@ import (
 type EntryKind string
 
 const (
-	EntryInput               EntryKind = "input"
-	EntryAssistant           EntryKind = "assistant"
-	EntryToolResult          EntryKind = "tool_result"
-	EntrySignal              EntryKind = "signal"
-	EntryCompaction          EntryKind = "context_checkpoint"
-	EntryOperationSettlement EntryKind = "operation_settlement"
+	EntryInput                EntryKind = "input"
+	EntryAssistant            EntryKind = "assistant"
+	EntryToolResult           EntryKind = "tool_result"
+	EntryBackgroundCompletion EntryKind = "background_completion"
+	EntryCompaction           EntryKind = "context_checkpoint"
+	EntryOperationSettlement  EntryKind = "operation_settlement"
 )
 
 // RegisterKind closes the set of register envelope kinds.

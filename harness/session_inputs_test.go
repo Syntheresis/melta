@@ -183,7 +183,7 @@ func TestPreparationSessionOwnsInputsAndState(t *testing.T) {
 			return PreparedExecution{}, sentinel
 		},
 	}}
-	_, _, _, _, err := h.prepareExecution(context.Background(), original, RequestKindMessage, nil)
+	_, _, _, _, err := h.prepareExecution(context.Background(), original, RequestKindMessage, EntryRef{}, nil)
 	if !errors.Is(err, sentinel) {
 		t.Fatalf("preparation error: %v", err)
 	}

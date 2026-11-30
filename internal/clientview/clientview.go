@@ -200,10 +200,10 @@ func ItemID(item protocol.ConversationItem) (string, error) {
 			return "", fmt.Errorf("assistant conversation item: %w", err)
 		}
 		id = value.ItemId
-	case "signal":
-		value, err := item.AsSignalItem()
+	case "background_completion":
+		value, err := item.AsBackgroundCompletionItem()
 		if err != nil {
-			return "", fmt.Errorf("signal conversation item: %w", err)
+			return "", fmt.Errorf("background completion conversation item: %w", err)
 		}
 		id = value.ItemId
 	case "context_checkpoint":

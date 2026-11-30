@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Syntheresis/melta/model"
 )
@@ -34,9 +36,10 @@ type backgroundGroup struct {
 }
 
 // launchInfo is one child Session's reserved completion identity and the
-// start's report choice.
+// start's report choice and label.
 type launchInfo struct {
 	completionID string // the child member's reserved completion identity
+	label        string // the start's report label
 	outputLimit  int    // the requested report body limit in UTF-8 bytes
 	report       bool   // the start requested a completion report
 }
@@ -153,56 +156,56 @@ func (h *Harness) finishBackgroundMember(c *coordinator, m *backgroundMember) {
 	_ = h.childCompletionSettled(c, "") // asynchronous notification; settlement latches storage failures before releasing the member
 }
 
-// bgDelivery is the resolved delivery mode of one background completion.
-type bgDelivery int
+// backgroundCompletionLabelLimit is the maximum number of runes one
+// completion label carries after the harness cut.
+const backgroundCompletionLabelLimit = 120
 
-const (
-	bgDeliverClosed   bgDelivery = iota // the durable signal entry
-	bgDeliverSteering                   // the successor admission delivers it after the boundary exit
-	bgDeliverIdle                       // normal admission under the completion identity
-)
+// cutBackgroundCompletionLabel applies the one label cut every completion
+// label takes: keep the text before the first newline; when the text carried a
+// newline or the kept text is longer than the limit, keep at most one rune
+// less than the limit and append an ellipsis.
+func cutBackgroundCompletionLabel(label string) string {
+	kept, _, newline := strings.Cut(label, "\n")
+	if !newline && utf8.RuneCountInString(kept) <= backgroundCompletionLabelLimit {
+		return kept
+	}
+	runes := []rune(kept)
+	if len(runes) > backgroundCompletionLabelLimit-1 {
+		runes = runes[:backgroundCompletionLabelLimit-1]
+	}
+	return string(runes) + "…"
+}
 
-// backgroundDeliveryPriority resolves one completion's delivery mode under
-// the caller-held coordinator mutex: a not-receivable parent (harness loss, a
-// non-open lifecycle, or a member stop) closes regardless of activity; an
-// active Operation steers — the waiting steering item is enqueued here, under
-// the same hold — an idle Session admits. Receivability outranks activity.
-func backgroundDeliveryPriority(h *Harness, c *coordinator, item *pendingMessage) bgDelivery {
-	if h.ctx.Err() != nil || c.graph.Session.State.Lifecycle != LifecycleOpen || memberStopping(c) {
-		return bgDeliverClosed
-	}
-	if c.graph.Session.State.CurrentOperationID != "" || c.run != nil {
-		c.steering = append(c.steering, item)
-		c.bumpLocalRevision() // the completion enqueue is a coordinator-local publication
-		return bgDeliverSteering
-	}
-	return bgDeliverIdle
+// backgroundCompletionText renders one completion as the exact model-visible
+// block: one user message with the completion identity and label as
+// attributes and the content as the body. A quote in either attribute is
+// written as &quot; and each closing tag in the content is written as
+// &lt;/background-completion>; nothing else is escaped.
+func backgroundCompletionText(completion BackgroundCompletion) string {
+	attribute := strings.NewReplacer(`"`, "&quot;")
+	content := strings.ReplaceAll(completion.Content, "</background-completion>", "&lt;/background-completion>")
+	return `<background-completion id="` + attribute.Replace(completion.ID) + `" label="` + attribute.Replace(completion.Label) + `">` + "\n" +
+		content + "\n</background-completion>"
 }
 
 // DeliverBackgroundCompletion delivers one background member's completion to
 // its owning Session. It resolves the process-local completion obligation
 // first — an unknown completion is not new work and never materializes a
-// Session — then claims the member first-writer and delivers by the resolved
-// mode: a not-receivable parent commits the durable background_completion
-// signal entry; a receivable active parent steers the completion into the
-// running Operation; a receivable idle parent admits it as an Operation under
-// the completion identity, and a known semantic refusal of that admission —
-// with the Session record readable and writable — becomes the same durable
-// signal entry instead. An already admitted completion is success. Only a
-// storage-class delivery failure (ErrStorage) is retained through the Harness
-// storage latch, and the first retained one is never replaced; the retention
-// happens before the claimed member finishes, so a joiner released by the
-// member finish observes the retained error; the claimed member still finishes
-// only after the delivery attempt, so a successful closed record commits
-// before the member is marked terminal, and a second delivery is a no-op.
-// Delivery is one attempt with no retry and no fallback write, and an exited
-// Job is removed after its callback: a process read cannot recover a failed
-// post-exit delivery's completion itself; the child's history is separate
-// evidence.
-func (h *Harness) DeliverBackgroundCompletion(ctx context.Context, sessionID, completionID, content string) error {
-	if content == "" {
-		return invalidInput("background completion content must be non-empty")
-	}
+// Session — then claims the member first-writer and delivers through the
+// Session's admission reservation on the message path: an idle Session admits
+// the completion as its own Operation, and an active one buffers it in the
+// steering FIFO. A completion a message would refuse, a failed admission, and
+// a completion whose drain delivery fails are dropped, and the claimed member
+// finishes after the one attempt. A closing Harness refuses the completion
+// right after the claim and before any Session read, with the same error
+// Submit returns; the member finishes as for any refusal. An empty completion
+// identity fails the entry codec and is dropped the same way. Only a
+// storage-class delivery failure is retained through the
+// Harness storage latch, and the first retained one is never replaced; the
+// retention happens before the claimed member finishes. Delivery is one
+// attempt with no retry and no fallback write, and a second delivery is a
+// no-op.
+func (h *Harness) DeliverBackgroundCompletion(ctx context.Context, sessionID, completionID string, completion BackgroundCompletion) error {
 	h.mu.Lock()
 	owner := h.sessions[sessionID]
 	h.mu.Unlock()
@@ -215,7 +218,12 @@ func (h *Harness) DeliverBackgroundCompletion(ctx context.Context, sessionID, co
 	if !ok {
 		return nil
 	}
-	err := h.deliverBackgroundCompletion(ctx, owner, member, content)
+	if err := h.ctx.Err(); err != nil { // the closing Harness refuses the completion before reading the Session
+		h.finishBackgroundMember(owner, member)
+		return err
+	}
+	completion.Label = cutBackgroundCompletionLabel(completion.Label)
+	err := h.deliverBackgroundCompletion(ctx, owner, completionID, completion)
 	if err != nil {
 		h.recordStorageFailure(err)
 	}
@@ -223,216 +231,26 @@ func (h *Harness) DeliverBackgroundCompletion(ctx context.Context, sessionID, co
 	return err
 }
 
-// deliverBackgroundCompletion runs one claimed completion's validated
-// delivery attempt. Normal coordinator validation precedes any graph
+// deliverBackgroundCompletion runs one claimed completion's validated delivery
+// attempt on the message path. Normal coordinator validation precedes any
 // interpretation: an unavailable parent returns its ordinary error with no
 // durable work, and the claimed member still finishes. The claimed member
 // remains in the group through the whole attempt, so recursive readiness and
 // Stop cannot treat it as finished before delivery has resolved.
-func (h *Harness) deliverBackgroundCompletion(ctx context.Context, c *coordinator, member *backgroundMember, content string) error {
+func (h *Harness) deliverBackgroundCompletion(ctx context.Context, c *coordinator, completionID string, completion BackgroundCompletion) error {
 	validated, release, err := h.acquireCoordinator(ctx, c.sessionID)
 	if err != nil {
 		return err
 	}
 	defer release()
-	part, err := model.NewContentPart(model.ContentPart{Kind: model.PartText, Text: content})
-	if err != nil {
-		return invalidInput("background completion content: %v", err)
-	}
-	parts := []model.ContentPart{part}
-	item := completionItem(member, parts)
-
-	validated.mu.Lock()
-	mode := backgroundDeliveryPriority(h, validated, item)
-	validated.mu.Unlock()
-	if mode == bgDeliverSteering { // the completion enqueue is a coordinator-local publication
-		h.observeInvalidation(validated)
-	}
-
-	switch mode {
-	case bgDeliverSteering:
-		return nil // enqueued at evaluation; the boundary exit and the successor admission deliver it
-	case bgDeliverIdle:
-		return h.deliverIdleCompletion(validated, item)
-	default:
-		return h.deliverClosedCompletion(validated, item.completion, content, nil)
-	}
-}
-
-// completionItem builds one completion's buffered input item: the completion
-// identity, the runtime origin, the report parts, and a copy of only the
-// related member kind and ID — never the live member the completion was
-// claimed from — so a deferred admission can still record the signal the idle
-// path would.
-func completionItem(member *backgroundMember, parts []model.ContentPart) *pendingMessage {
-	return &pendingMessage{
-		operationID: member.completionID,
-		origin:      InputOriginRuntime,
-		content:     parts,
-		completion:  completionMember(member),
-	}
-}
-
-// completionMember copies the related member kind and ID of one claimed
-// completion.
-func completionMember(member *backgroundMember) *relatedMember {
-	return &relatedMember{Kind: string(member.kind), ID: member.id}
-}
-
-// deliverIdleCompletion admits one completion through the idle path: it takes
-// the Session's admission reservation, re-evaluates the same priority under
-// it — a run installed while the reservation waited re-routes to steering,
-// lost receivability to the closed path — and admits through the held
-// reservation, installing the execution before releasing it. The reserved
-// body runs directly because the reservation is already held: a wrapper that
-// takes its own reservation would deadlock against itself. A reserve failure resolves to
-// the closed path; a semantic refusal of the admission decision becomes the
-// operationless signal under the same reservation; every other admission
-// failure is final: no retry and no fallback signal write.
-func (h *Harness) deliverIdleCompletion(c *coordinator, item *pendingMessage) error {
-	text := item.content[0].Text
-	release, err := h.reserve(h.ctx, c)
-	if err != nil { // the reservation failed under harness loss: re-evaluated receivability is the closed path
-		return h.deliverClosedCompletion(c, item.completion, text, nil)
-	}
-	defer release()
-	c.mu.Lock()
-	sessionID := c.sessionID
-	mode := backgroundDeliveryPriority(h, c, item)
-	c.mu.Unlock()
-	if mode == bgDeliverSteering { // the completion enqueue is a coordinator-local publication
-		h.observeInvalidation(c)
-	}
-	switch mode {
-	case bgDeliverClosed:
-		return h.deliverClosedCompletion(c, item.completion, text, nil)
-	case bgDeliverSteering:
-		return nil // enqueued at the re-evaluation
-	}
-	rec, prepared, _, err := h.admitReserved(h.ctx, c, admissionRequest{
-		SessionID:   sessionID,
-		OperationID: item.operationID,
-		Kind:        RequestKindMessage,
+	_, _, err = h.routeInput(ctx, validated, admissionRequest{
+		SessionID:   c.sessionID,
+		OperationID: completionID,
+		Kind:        RequestKindBackgroundCompletion,
 		Origin:      InputOriginRuntime,
-		Content:     item.content,
-	})
-	if err != nil {
-		return h.resolveCompletionFailure(c, item.completion, text, nil, err)
-	}
-	if prepared != nil { // install the execution before the deferred release runs
-		h.startExecution(c, rec.Admission.OperationID, *prepared)
-	}
-	return nil
-}
-
-// resolveCompletionFailure applies the one completion error policy shared by
-// the idle and buffered delivery owners: a refusal becomes the operationless
-// signal under the caller's reservation, and every remaining failure returns
-// with its cause for the owner's existing first-failure retention. Existing
-// same-kind admission is success and never reaches this policy.
-func (h *Harness) resolveCompletionFailure(c *coordinator, related *relatedMember, content string, buffered *pendingMessage, err error) error {
-	if isAdmissionRefusal(err) {
-		return h.deliverClosedCompletion(c, related, content, buffered)
-	}
+		Completion:  &completion,
+	}, MessageModeRegular)
 	return err
-}
-
-// deliverClosedCompletion commits one operationless background_completion
-// signal entry through the compare/commit/adopt/rematerialize pattern, with
-// the coordinator mutex held across the whole transaction: it re-reads and
-// decodes the parent register, compares its revision with the resident view —
-// decode failure is corruption and drift the revision-race conflict — inserts
-// the entry with the completion's related member kind/ID and the
-// producer-bounded content, and replaces the Session register with its
-// unchanged payload and advanced revision. A buffered completion verifies
-// under the same held mutex that the exact selected head still belongs to its
-// buffer: a stop or shutdown that discarded it during preparation leaves no
-// record. On transaction error the filtered corruption marker runs; on
-// revision drift the view rematerializes once on the settlement context,
-// whose failure replaces the original error. Delivery is never retried.
-func (h *Harness) deliverClosedCompletion(c *coordinator, related *relatedMember, content string, buffered *pendingMessage) error {
-	c.mu.Lock()
-	if buffered != nil && !c.holdsBufferedLocked(buffered) {
-		c.mu.Unlock()
-		return nil // the stop or shutdown discarded the selected item: it never reappears as a signal
-	}
-	sessionID := c.graph.Session.Identity.SessionID
-	view := c.graph.Session
-	entryID, err := newHexID()
-	if err != nil {
-		c.mu.Unlock()
-		return fmt.Errorf("%w: %v", ErrStorage, err)
-	}
-	entry := signalEntry{
-		SessionID:     sessionID,
-		EntryID:       entryID,
-		Signal:        SignalBackgroundCompletion,
-		RelatedMember: related,
-		Content:       content,
-	}
-	payload, err := encodeSignalEntry(entry)
-	if err != nil {
-		c.mu.Unlock()
-		return err
-	}
-	settleCtx := context.WithoutCancel(h.ctx)
-	var (
-		committedSession SessionRecord
-		adopted          graphEntry
-	)
-	err = h.deps.Storage.Transact(settleCtx, func(tx Transaction) error {
-		key := RegisterKey{SessionID: sessionID, Kind: RegisterSession}
-		reg, err := tx.ReadRegister(key)
-		if err != nil {
-			return err
-		}
-		current, err := decodeSessionRegister(reg)
-		if err != nil {
-			return corruptSession(sessionID, "session register: %v", err)
-		}
-		if reg.Revision != view.Revision {
-			return fmt.Errorf("%w: session %q revision %d changed concurrently to %d", errRevisionRace, sessionID, view.Revision, reg.Revision)
-		}
-		adopted, err = insertAndAdopt(tx, sessionID, EntryDraft{
-			SessionID: sessionID,
-			ID:        entryID,
-			Kind:      EntrySignal,
-			Payload:   payload,
-		})
-		if err != nil {
-			return err
-		}
-		committedSession = SessionRecord{Identity: current.Identity, State: current.State}
-		sessionPayload, err := encodeSessionRegister(committedSession)
-		if err != nil {
-			return err
-		}
-		replaced, err := tx.ReplaceRegister(key, reg.Revision, sessionPayload)
-		if err != nil {
-			return err
-		}
-		committedSession.Revision = replaced.Revision
-		return nil
-	})
-	if err != nil {
-		h.markCorrupt(sessionID, err)
-		c.mu.Unlock()
-		if errors.Is(err, errRevisionRace) { // a foreign writer changed the durable state under the resident view
-			if rerr := h.rematerialize(settleCtx, c, sessionID); rerr != nil { // a discovered corruption or storage failure is the current truth
-				return rerr
-			}
-		}
-		return err
-	}
-	c.graph.Entries = append(c.graph.Entries, adopted)
-	c.graph.Session = committedSession
-	dropped := c.dropBufferedLocked(buffered) // the head leaves in the same adoption hold as its signal
-	if dropped {
-		c.bumpLocalRevision()
-	}
-	c.mu.Unlock()
-	h.observeInvalidation(c) // the durable operationless completion advance
-	return nil
 }
 
 // childCompletionSettled is the one settlement check behind both readiness
@@ -508,11 +326,14 @@ func (h *Harness) childCompletionSettled(c *coordinator, settledOperationID stri
 	}
 	content := childCompletionContent(c.graph, info.outputLimit)
 	c.mu.Unlock()
-	// The parent-side delivery runs on the same settlement context, so a
-	// canceled Harness routes it to the durable closed path instead of
-	// failing the parent's cold load; a live Harness keeps the ordinary
-	// priority decision.
-	return h.DeliverBackgroundCompletion(settleCtx, parentID, info.completionID, content)
+	// The parent-side delivery runs on the same settlement context: a
+	// canceled Harness refuses it as it refuses a message, so the completion
+	// is dropped and the child's report never reaches a closed parent.
+	return h.DeliverBackgroundCompletion(settleCtx, parentID, info.completionID, BackgroundCompletion{
+		ID:      c.sessionID,
+		Label:   info.label,
+		Content: content,
+	})
 }
 
 // abandonChildCompletion releases one pending completion's process-local
@@ -531,64 +352,44 @@ func (h *Harness) abandonChildCompletion(parentID, completionID string) {
 	h.claimFinishBackgroundMember(parent, completionID)
 }
 
-// childCompletionContent renders one settled child's parent-facing report:
-// the stable header "Session <id>: <terminal status>", followed by a newline
-// and a body only when the body is non-empty. The body is the latest committed
-// Operation settlement's final assistant text — the last assistant entry
-// belonging to that Operation with its text parts joined in stored order — on
-// success and interruption, and the settlement's diagnostic on failure.
-// Earlier assistant turns, tool results, and previous Operations never
-// contribute, and a failure's assistant text never replaces its diagnostic.
-// The body is capped at the start's requested limit and, separately, at what
-// the whole-report bound leaves after the header's newline; both bounds count
-// the trailing marker, and an empty body keeps the header alone. A terminal,
-// retired and quiet child with a pending completion always owns a settlement
-// entry — a pending completion implies a launched child, an empty current
-// Operation leaves every Operation terminal, and each terminal Operation owns
-// exactly one settlement — so an absent settlement is unreachable for a
-// validated graph and renders as empty content, which the delivery's
-// non-empty-content guard rejects uniformly.
+// childCompletionContent renders one settled child's parent-facing report
+// content: the joined text of the Session's last assistant entry. When the
+// latest settlement failed or was interrupted, its detail comes first,
+// followed by a newline and that text when it is not empty. The content is
+// capped at the start's requested limit; truncateCompletionText defaults a zero
+// limit to the 1 MiB bound, and a launch refuses a larger limit.
 func childCompletionContent(g *sessionGraph, outputLimit int) string {
 	var settlement *operationSettlementEntry
+	var assistant *assistantEntry
 	for i := range g.Entries {
-		if g.Entries[i].Settlement != nil {
-			settlement = g.Entries[i].Settlement
+		entry := &g.Entries[i]
+		if entry.Settlement != nil {
+			settlement = entry.Settlement
+		}
+		if entry.Assistant != nil {
+			assistant = entry.Assistant
 		}
 	}
-	if settlement == nil {
-		return "" // unreachable for a validated graph
+	var text string
+	if assistant != nil {
+		for _, part := range assistant.Content {
+			text += part.Text
+		}
 	}
-	header := fmt.Sprintf("Session %s: %s", g.Session.Identity.SessionID, settlement.Status)
-	var body string
+	var content string
 	switch settlement.Status {
-	case OperationSuccess, OperationInterruption:
-		var assistant *assistantEntry
-		for i := range g.Entries {
-			e := &g.Entries[i]
-			if e.Assistant != nil && e.Envelope.OperationID == settlement.OperationID {
-				assistant = e.Assistant
-			}
-		}
-		if assistant != nil {
-			for _, part := range assistant.Content {
-				body += part.Text
-			}
+	case OperationFailure, OperationInterruption:
+		content = settlement.Detail
+		if text != "" {
+			content += "\n" + text
 		}
 	default:
-		body = settlement.Detail
+		content = text
 	}
-	limit := outputLimit
-	if whole := maxCompletionReportBytes - len(header) - 1; limit <= 0 || limit > whole {
-		limit = whole
-	}
-	if body = truncateCompletionText(body, limit); body == "" {
-		return header
-	}
-	return header + "\n" + body
+	return truncateCompletionText(content, outputLimit)
 }
 
-// maxCompletionReportBytes bounds one rendered report as a whole, header,
-// separator and body together.
+// maxCompletionReportBytes bounds one rendered report content.
 const maxCompletionReportBytes = 1048576
 
 // truncateCompletionText caps one rendered report body at limit UTF-8 bytes,
@@ -860,8 +661,8 @@ func (h *Harness) StartJob(ctx context.Context, sessionID, jobID string, spawn f
 // LaunchChildRequest is the input of one child launch: the open root parent
 // Session, the requested Session inputs and message, the caller-generated
 // globally unique Operation identity, the calling extension's attribution,
-// the requested report body limit, and whether the start requests a completion
-// report.
+// the requested report body limit, whether the start requests a completion
+// report, and the report's label.
 type LaunchChildRequest struct {
 	ParentSessionID string
 	Inputs          SessionInputs
@@ -869,6 +670,7 @@ type LaunchChildRequest struct {
 	Content         []model.ContentPart
 	OperationID     string // caller-generated, globally unique
 	ExtensionID     string // the calling extension's attribution
+	Label           string // the completion report's label; required when Report
 	OutputLimit     int    // maximum report body size in UTF-8 bytes; 0 keeps the 1 MiB report bound
 	Report          bool   // whether the settled child hands the parent a report
 }
@@ -902,6 +704,9 @@ func (h *Harness) LaunchChildSession(ctx context.Context, req LaunchChildRequest
 	if req.OutputLimit < 0 || req.OutputLimit > 1048576 {
 		return LaunchChildResult{}, invalidInput("output limit %d is outside 0..1048576 UTF-8 bytes", req.OutputLimit)
 	}
+	if req.Report && req.Label == "" {
+		return LaunchChildResult{}, invalidInput("a report start requires a label")
+	}
 	if err := validateHexID(req.ParentSessionID, "parent session id"); err != nil {
 		return LaunchChildResult{}, invalidInput("parent session id: %v", err)
 	}
@@ -933,7 +738,7 @@ func (h *Harness) LaunchChildSession(ctx context.Context, req LaunchChildRequest
 		Identity:       childIdentity,
 		Inputs:         req.Inputs,
 		ExtensionState: req.ExtensionState,
-	}, RequestKindMessage, content)
+	}, RequestKindMessage, EntryRef{}, content)
 	if err != nil {
 		return LaunchChildResult{}, err
 	}
@@ -979,7 +784,7 @@ func (h *Harness) LaunchChildSession(ctx context.Context, req LaunchChildRequest
 
 	if err := h.backgroundHandoffFailure(c, member); err != nil {
 		h.releasePrepared(&prepared) // the rejected handoff settles its member and drops the prepared execution
-		return LaunchChildResult{ChildSessionID: childID}, h.settleRejectedChildLaunch(c, member, childID, req.OperationID, req.OutputLimit, req.Report)
+		return LaunchChildResult{ChildSessionID: childID}, h.settleRejectedChildLaunch(c, member, childID, req.OperationID, req.Label, req.OutputLimit, req.Report)
 	}
 	// The committed child installs as a stable cell with its validated durable
 	// graph and a call-owned pin, so the pending completion and the execution
@@ -994,7 +799,7 @@ func (h *Harness) LaunchChildSession(ctx context.Context, req LaunchChildRequest
 	}
 	defer childRelease()
 	childCoordinator.mu.Lock()
-	childCoordinator.pendingCompletion = &launchInfo{completionID: member.completionID, outputLimit: req.OutputLimit, report: req.Report}
+	childCoordinator.pendingCompletion = &launchInfo{completionID: member.completionID, label: req.Label, outputLimit: req.OutputLimit, report: req.Report}
 	childCoordinator.mu.Unlock()
 	h.observeInvalidation(childCoordinator) // the durable child creation
 	h.observeOperationAdmitted(childID, req.OperationID)
@@ -1055,7 +860,7 @@ func (h *Harness) launchTransaction(tx Transaction, view SessionRecord, req Laun
 // After successful settlement the start's report choice decides: the usual
 // completion owner waits for any remaining child work and delivers its report,
 // and a report-free start releases the member at settlement.
-func (h *Harness) settleRejectedChildLaunch(c *coordinator, member *backgroundMember, childID, operationID string, outputLimit int, report bool) error {
+func (h *Harness) settleRejectedChildLaunch(c *coordinator, member *backgroundMember, childID, operationID, label string, outputLimit int, report bool) error {
 	child, childRelease, err := h.acquireCoordinator(context.WithoutCancel(h.ctx), childID)
 	if err == nil {
 		defer childRelease()
@@ -1071,7 +876,11 @@ func (h *Harness) settleRejectedChildLaunch(c *coordinator, member *backgroundMe
 		return err
 	}
 	child.mu.Lock()
-	child.pendingCompletion = &launchInfo{completionID: member.completionID, outputLimit: outputLimit, report: report}
+	child.pendingCompletion = &launchInfo{completionID: member.completionID, label: label, outputLimit: outputLimit, report: report}
 	child.mu.Unlock()
-	return h.childCompletionSettled(child, "")
+	err = h.childCompletionSettled(child, "")
+	if err != nil && errors.Is(err, ErrStorage) { // a refused or dropped report never fails the committed launch
+		return err
+	}
+	return nil
 }

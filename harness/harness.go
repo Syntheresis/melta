@@ -42,10 +42,13 @@ type PreparationSession struct {
 	ExtensionState map[string]SessionStateValue
 }
 
-// PreparationRequest is the input of one preparation call.
+// PreparationRequest is the input of one preparation call. TurnEntry is the
+// Session's latest Operation-owned input entry for a background completion's
+// admission, and the zero entry when there is none or for every other kind.
 type PreparationRequest struct {
 	Session     PreparationSession
 	RequestKind RequestKind
+	TurnEntry   EntryRef
 	Content     []model.ContentPart
 }
 
@@ -417,19 +420,29 @@ type Harness struct {
 	cleanupFailure error
 }
 
-// pendingMessage is one buffered Submit: a process-local FIFO item that is
+// pendingMessage is one buffered input: a process-local FIFO item that is
 // neither a durable Operation nor a Session entry while it waits, carries no
-// idempotency, and is discarded on Harness-context loss. A delivery's
-// selected head stays buffered until its one attempt resolves. A buffered
-// background completion also carries a copy of its related member kind and ID,
-// never the original live member, so a refused admission can still record the
-// signal the closed path would.
+// idempotency, and is discarded on Harness-context loss. A delivery's selected
+// head stays buffered until its one attempt resolves. A buffered background
+// completion carries its completion value and the request's content (none for
+// a completion); a pending read renders the block from the typed value.
 type pendingMessage struct {
 	operationID string
 	origin      InputOrigin
 	extensionID string
 	content     []model.ContentPart
-	completion  *relatedMember // nil for ordinary input
+	completion  *BackgroundCompletion // nil for ordinary input
+}
+
+// pendingContent returns the content one pending read shows for this item: the
+// rendered completion block for a completion, the item's own content otherwise.
+// A buffered completion keeps no rendered content of its own, so its later
+// preparation receives no content exactly as an idle completion's does.
+func (item *pendingMessage) pendingContent() []model.ContentPart {
+	if item.completion != nil {
+		return []model.ContentPart{{Kind: model.PartText, Text: backgroundCompletionText(*item.completion)}}
+	}
+	return item.content
 }
 
 // activeExecution is the one in-flight execution of a coordinator: installed
@@ -743,11 +756,11 @@ func (h *Harness) updateOpenSession(ctx context.Context, sessionID, operation st
 // input enters the steering FIFO and queued input enters the queued FIFO. The
 // buffers are process-local: a buffered item is not a durable Operation or
 // Session entry, has no idempotency, and is discarded on Harness-context
-// loss. Submit holds the Session's admission reservation across its whole
-// routing decision: an existing same-Session/message Operation resolves
-// before routing, a waiter routes by mode only after the winning admission —
-// or its own enqueue — has settled, and an idle caller admits through the
-// held reservation, installing the prepared execution before releasing it.
+// loss. Submit validates its input and then routes through the shared
+// reservation path: an existing same-Session/message Operation resolves before
+// routing, a waiter routes by mode only after the winning admission — or its
+// own enqueue — has settled, and an idle caller admits through the held
+// reservation, installing the prepared execution before releasing it.
 func (h *Harness) Submit(ctx context.Context, req SubmitRequest) (SubmitResult, error) {
 	if err := h.ctx.Err(); err != nil { // cancellation has closed admission
 		return SubmitResult{}, err
@@ -766,45 +779,71 @@ func (h *Harness) Submit(ctx context.Context, req SubmitRequest) (SubmitResult, 
 		return SubmitResult{}, err
 	}
 	defer release()
-	admissionRelease, err := h.reserve(ctx, c) // the reservation precedes every routing decision
+	disposition, rec, err := h.routeInput(ctx, c, admissionRequest{
+		SessionID:   req.SessionID,
+		OperationID: req.OperationID,
+		Kind:        RequestKindMessage,
+		Origin:      req.Origin,
+		ExtensionID: req.ExtensionID,
+		Content:     content,
+	}, req.Mode)
 	if err != nil {
 		return SubmitResult{}, err
+	}
+	if disposition == DispositionSteering || disposition == DispositionQueued {
+		return SubmitResult{Disposition: disposition}, nil
+	}
+	return SubmitResult{Disposition: disposition, Operation: &rec}, nil
+}
+
+// routeInput takes the Session's admission reservation and routes one
+// validated input exactly as Submit does: a gone Session is absent, an
+// existing same-Session Operation of the same kind resolves before routing, a
+// not-open or stopping Session is refused, an active Session buffers the item
+// in the FIFO its mode selects, and an idle Session admits through the held
+// reservation, installing the prepared execution before releasing it. A
+// background completion routes as a regular message and buffers its block as
+// the pending content.
+func (h *Harness) routeInput(ctx context.Context, c *coordinator, req admissionRequest, mode MessageMode) (SubmitDisposition, OperationRecord, error) {
+	admissionRelease, err := h.reserve(ctx, c) // the reservation precedes every routing decision
+	if err != nil {
+		return "", OperationRecord{}, err
 	}
 	defer admissionRelease()
 	c.mu.Lock()
 	if c.gone { // a deletion committed after materialization: no buffer or admission on the absent Session
 		c.mu.Unlock()
-		return SubmitResult{}, notFoundSession(req.SessionID)
+		return "", OperationRecord{}, notFoundSession(req.SessionID)
 	}
 	if rec, ok := c.graph.Operation(req.OperationID); ok { // existing resolves before routing
-		if rec.Admission.RequestKind != RequestKindMessage { // a compact Operation's identity rejects message reuse
+		if rec.Admission.RequestKind != req.Kind { // a different request kind's use of the identity is invalid
 			c.mu.Unlock()
-			return SubmitResult{}, invalidInput("operation %q already exists in session %q with a different request kind", req.OperationID, req.SessionID)
+			return "", OperationRecord{}, invalidInput("operation %q already exists in session %q with a different request kind", req.OperationID, req.SessionID)
 		}
 		first := ownOperationRecord(rec)
 		c.mu.Unlock()
-		return SubmitResult{Disposition: DispositionExisting, Operation: &first}, nil
+		return DispositionExisting, first, nil
 	}
 	if c.graph.Session.State.Lifecycle != LifecycleOpen {
 		c.mu.Unlock()
-		return SubmitResult{}, invalidInput("session %q is archived; admission requires an open Session", req.SessionID)
+		return "", OperationRecord{}, invalidInput("session %q is archived; admission requires an open Session", req.SessionID)
 	}
 	if memberStopping(c) {
 		c.mu.Unlock()
-		return SubmitResult{}, invalidInput("session is closed to agent work")
+		return "", OperationRecord{}, invalidInput("session is closed to agent work")
 	}
 	if err := ctx.Err(); err != nil { // the routing gate: cancellation observed here publishes nothing
 		c.mu.Unlock()
-		return SubmitResult{}, err
+		return "", OperationRecord{}, err
 	}
 	if err := h.ctx.Err(); err != nil {
 		c.mu.Unlock()
-		return SubmitResult{}, err
+		return "", OperationRecord{}, err
 	}
 	if c.graph.Session.State.CurrentOperationID != "" || c.run != nil { // active: buffer by mode; the enqueue is the publication gate
-		item := &pendingMessage{operationID: req.OperationID, origin: req.Origin, extensionID: req.ExtensionID, content: content}
+		item := &pendingMessage{operationID: req.OperationID, origin: req.Origin, extensionID: req.ExtensionID, content: req.Content, completion: req.Completion}
 		disposition := DispositionSteering
-		if req.Mode == MessageModeQueued {
+		if mode == MessageModeQueued {
 			c.queued = append(c.queued, item)
 			disposition = DispositionQueued
 		} else {
@@ -813,27 +852,20 @@ func (h *Harness) Submit(ctx context.Context, req SubmitRequest) (SubmitResult, 
 		c.bumpLocalRevision() // the buffer enqueue is a coordinator-local publication
 		c.mu.Unlock()
 		h.observeInvalidation(c)
-		return SubmitResult{Disposition: disposition}, nil
+		return disposition, OperationRecord{}, nil
 	}
 	c.mu.Unlock()
 
 	// the idle branch admits through the held reservation; the returned
 	// execution installs before the deferred release runs
-	rec, prepared, disposition, err := h.admitReserved(ctx, c, admissionRequest{
-		SessionID:   req.SessionID,
-		OperationID: req.OperationID,
-		Kind:        RequestKindMessage,
-		Origin:      req.Origin,
-		ExtensionID: req.ExtensionID,
-		Content:     content,
-	})
+	rec, prepared, disposition, err := h.admitReserved(ctx, c, req)
 	if err != nil {
-		return SubmitResult{}, err
+		return "", OperationRecord{}, err
 	}
 	if prepared != nil { // install process-local execution and start Agent only after commit
 		h.startExecution(c, rec.Admission.OperationID, *prepared)
 	}
-	return SubmitResult{Disposition: disposition, Operation: &rec}, nil
+	return disposition, rec, nil
 }
 
 // Compact compacts one idle Session manually under a dedicated Operation: the
@@ -1302,13 +1334,6 @@ func (c *coordinator) discardBuffers() bool {
 	return changed
 }
 
-// holdsBufferedLocked reports whether one selected item is still the head of
-// whichever process-local buffer holds it. The caller holds the coordinator
-// mutex.
-func (c *coordinator) holdsBufferedLocked(item *pendingMessage) bool {
-	return (len(c.steering) > 0 && c.steering[0] == item) || (len(c.queued) > 0 && c.queued[0] == item)
-}
-
 // dropBufferedLocked removes one delivery's previously selected pending item
 // from the head of whichever buffer still holds it, reporting whether it
 // removed anything. The caller holds the coordinator mutex. Only the exact
@@ -1566,6 +1591,9 @@ type admissionRequest struct {
 	Origin      InputOrigin
 	ExtensionID string
 	Content     []model.ContentPart
+	// Completion is the completion a background_completion admission records;
+	// nil for every other kind.
+	Completion *BackgroundCompletion
 	// buffered identifies a drain's head for removal during adoption; nil
 	// leaves the FIFOs unchanged for ordinary admissions.
 	buffered *pendingMessage
@@ -1579,45 +1607,6 @@ var errAdmissionExisting = errors.New("harness: operation already admitted in th
 // admission, or effect transaction: durable state changed under the
 // coordinator's validated view. It keeps the landed conflict class reachable.
 var errRevisionRace = fmt.Errorf("harness: session changed concurrently: %w", ErrConflict)
-
-// isPreparationRefusal reports whether one preparation failure is the
-// completion admission's known non-admission: an ordinary producer failure
-// before any publication, typed or not. Storage, corruption, cancellation and
-// absent-owner outcomes keep their own class.
-func isPreparationRefusal(err error) bool {
-	if err == nil {
-		return false
-	}
-	return !errors.Is(err, ErrStorage) && !errors.Is(err, ErrNotFound) && !isCorruption(err) &&
-		!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
-}
-
-// admissionRefusal is the one private semantic-refusal wrapper: the admission
-// decision rejected otherwise valid input because of the Session's own
-// readable and writable state — archived, stopping, or already running an
-// Operation — or because preparation refused the admission before publication.
-// A background completion answers a refusal with its operationless signal;
-// storage, corruption, owner loss, conflict, identity misuse and producer
-// failures are never refusals and keep their own propagation and latch.
-type admissionRefusal struct{ cause error }
-
-func (e *admissionRefusal) Error() string { return e.cause.Error() }
-func (e *admissionRefusal) Unwrap() error { return e.cause }
-
-// refuseAdmission marks one admission decision's semantic refusal.
-func refuseAdmission(cause error) error {
-	if cause == nil {
-		return nil
-	}
-	return &admissionRefusal{cause: cause}
-}
-
-// isAdmissionRefusal reports whether one error is the admission decision's own
-// semantic refusal.
-func isAdmissionRefusal(err error) bool {
-	var refusal *admissionRefusal
-	return errors.As(err, &refusal)
-}
 
 // validateSubmitInput validates one submitted message's identity, origin,
 // provenance, and content, returning the owned content copy every downstream
@@ -1663,7 +1652,9 @@ func validateInputProvenance(origin InputOrigin, extensionID string) error {
 // transactional publication. The caller holds the Session's admission
 // reservation and releases it only after the returned execution, when present,
 // is installed. A prepared execution returns only for a newly admitted
-// Operation; an existing resolution carries none.
+// Operation; an existing resolution carries none. A background completion's
+// preparation receives no content and the Session's latest Operation-owned
+// input entry as its turn entry.
 func (h *Harness) admitReserved(ctx context.Context, c *coordinator, req admissionRequest) (OperationRecord, *PreparedExecution, SubmitDisposition, error) {
 	c.mu.Lock()
 	if c.gone { // a deletion committed while the reservation holder was outside the lock: never prepare for an absent Session
@@ -1679,29 +1670,30 @@ func (h *Harness) admitReserved(ctx context.Context, c *coordinator, req admissi
 	}
 	if c.graph.Session.State.Lifecycle != LifecycleOpen {
 		c.mu.Unlock()
-		return OperationRecord{}, nil, "", refuseAdmission(invalidInput("session %q is archived; admission requires an open Session", req.SessionID))
+		return OperationRecord{}, nil, "", invalidInput("session %q is archived; admission requires an open Session", req.SessionID)
 	}
 	if memberStopping(c) {
 		c.mu.Unlock()
-		return OperationRecord{}, nil, "", refuseAdmission(invalidInput("session is closed to agent work"))
+		return OperationRecord{}, nil, "", invalidInput("session is closed to agent work")
 	}
 	if c.graph.Session.State.CurrentOperationID != "" {
 		running := c.graph.Session.State.CurrentOperationID
 		c.mu.Unlock()
-		return OperationRecord{}, nil, "", refuseAdmission(invalidInput("session %q already runs operation %q; admission requires an idle Session", req.SessionID, running))
+		return OperationRecord{}, nil, "", invalidInput("session %q already runs operation %q; admission requires an idle Session", req.SessionID, running)
 	}
 	view := c.graph.Session // the state the reservation resolved on
+	var turn EntryRef
+	if req.Kind == RequestKindBackgroundCompletion {
+		turn = latestOwnedInput(c.graph)
+	}
 	c.mu.Unlock()
 
 	prepared, capture, prepCtx, cleanup, err := h.prepareExecution(ctx, PreparationSession{
 		Identity:       view.Identity,
 		Inputs:         view.State.Inputs,
 		ExtensionState: view.State.ExtensionState,
-	}, req.Kind, req.Content)
+	}, req.Kind, turn, req.Content)
 	if err != nil {
-		if isPreparationRefusal(err) { // known non-admission before publication, typed or not: nothing was written
-			return OperationRecord{}, nil, "", refuseAdmission(err)
-		}
 		return OperationRecord{}, nil, "", err
 	}
 	defer cleanup() // the combined context stays live until publication returns
@@ -1721,6 +1713,21 @@ func (h *Harness) admitReserved(ctx context.Context, c *coordinator, req admissi
 	return ownOperationRecord(record), &prepared, DispositionAdmitted, nil
 }
 
+// latestOwnedInput resolves the Session's latest input entry owned by an
+// Operation: the turn a background completion's tools attribute their file
+// changes to. It returns the zero entry when the Session carries no such
+// input.
+func latestOwnedInput(g *sessionGraph) EntryRef {
+	var turn EntryRef
+	for i := range g.Entries {
+		entry := &g.Entries[i]
+		if entry.Input != nil && entry.Envelope.OperationID != "" {
+			turn = EntryRef{SessionID: g.Session.Identity.SessionID, EntryID: entry.Envelope.ID}
+		}
+	}
+	return turn
+}
+
 // prepareExecution is the shared outside-lock preparation and validation of
 // one admission producer, used by normal admission, Fork, and child launch: it merges
 // the caller context with the Harness context, invokes the single preparation
@@ -1733,7 +1740,7 @@ func (h *Harness) admitReserved(ctx context.Context, c *coordinator, req admissi
 // cancellation observed after preparation — so only an adopted prepared
 // execution ever carries one. Caller or Harness cancellation before or after
 // preparation publishes nothing.
-func (h *Harness) prepareExecution(ctx context.Context, session PreparationSession, kind RequestKind, content []model.ContentPart) (PreparedExecution, ExecutionCapture, context.Context, context.CancelFunc, error) {
+func (h *Harness) prepareExecution(ctx context.Context, session PreparationSession, kind RequestKind, turn EntryRef, content []model.ContentPart) (PreparedExecution, ExecutionCapture, context.Context, context.CancelFunc, error) {
 	prepCtx, cancel := context.WithCancel(h.ctx)
 	stop := context.AfterFunc(ctx, cancel)
 	cleanup := func() {
@@ -1753,6 +1760,7 @@ func (h *Harness) prepareExecution(ctx context.Context, session PreparationSessi
 	prepared, prepErr := h.deps.Prepare(prepCtx, PreparationRequest{
 		Session:     session,
 		RequestKind: kind,
+		TurnEntry:   turn,
 		Content:     ownContentParts(content),
 	})
 	if prepErr != nil {
@@ -1852,10 +1860,10 @@ func (h *Harness) publishAdmission(ctx context.Context, c *coordinator, view Ses
 			}
 			// a violated semantic precondition outranks the conflict class
 			if current.State.Lifecycle != LifecycleOpen {
-				return refuseAdmission(invalidInput("session %q is archived; admission requires an open Session", req.SessionID))
+				return invalidInput("session %q is archived; admission requires an open Session", req.SessionID)
 			}
 			if current.State.CurrentOperationID != "" {
-				return refuseAdmission(invalidInput("session %q already runs operation %q; admission requires an idle Session", req.SessionID, current.State.CurrentOperationID))
+				return invalidInput("session %q already runs operation %q; admission requires an idle Session", req.SessionID, current.State.CurrentOperationID)
 			}
 			return fmt.Errorf("%w: session %q revision %d changed concurrently to %d", errRevisionRace, req.SessionID, view.Revision, reg.Revision)
 		}
@@ -1923,8 +1931,43 @@ func (h *Harness) publishAdmission(ctx context.Context, c *coordinator, view Ses
 // same-Session Operation read for normal admission, the exact idempotency
 // lookup for Fork.
 func produceAdmission(tx Transaction, session SessionRecord, capture ExecutionCapture, req admissionRequest) (OperationRecord, SessionRecord, graphEntry, error) {
-	if req.Kind == RequestKindCompact {
-		now := time.Now().UTC()
+	if req.Kind == RequestKindCompact || req.Kind == RequestKindBackgroundCompletion {
+		admittedAt := time.Now().UTC()
+		var (
+			completion *backgroundCompletionEntry
+			entry      graphEntry
+		)
+		if req.Kind == RequestKindBackgroundCompletion {
+			entryID, err := newHexID()
+			if err != nil {
+				return OperationRecord{}, SessionRecord{}, graphEntry{}, fmt.Errorf("%w: %v", ErrStorage, err)
+			}
+			value := backgroundCompletionEntry{
+				SessionID:   req.SessionID,
+				EntryID:     entryID,
+				OperationID: req.OperationID,
+				ID:          req.Completion.ID,
+				Label:       req.Completion.Label,
+				Content:     req.Completion.Content,
+			}
+			payload, err := encodeBackgroundCompletionEntry(value)
+			if err != nil {
+				return OperationRecord{}, SessionRecord{}, graphEntry{}, err
+			}
+			inserted, err := tx.InsertEntry(EntryDraft{
+				SessionID:   req.SessionID,
+				ID:          entryID,
+				OperationID: req.OperationID,
+				Kind:        EntryBackgroundCompletion,
+				Payload:     payload,
+			})
+			if err != nil {
+				return OperationRecord{}, SessionRecord{}, graphEntry{}, err
+			}
+			completion = &value
+			entry = graphEntry{Envelope: inserted, BackgroundCompletion: completion}
+			admittedAt = inserted.CommittedAt
+		}
 		record := OperationRecord{
 			Admission: OperationAdmission{
 				SessionID:   req.SessionID,
@@ -1932,11 +1975,11 @@ func produceAdmission(tx Transaction, session SessionRecord, capture ExecutionCa
 				RequestKind: req.Kind,
 				Inputs:      session.State.Inputs.Owned(),
 				Execution:   capture,
-				AdmittedAt:  now,
+				AdmittedAt:  admittedAt,
 			},
 			State: OperationCurrentState{
 				Status:           OperationRunning,
-				StartedAt:        now,
+				StartedAt:        admittedAt,
 				PendingToolCalls: []PendingToolCall{},
 				Usage:            UsageTotals{},
 			},
@@ -1955,7 +1998,7 @@ func produceAdmission(tx Transaction, session SessionRecord, capture ExecutionCa
 		record.Revision = registered.Revision
 		state := session.State
 		state.CurrentOperationID = req.OperationID
-		state.LastActivity = now
+		state.LastActivity = admittedAt
 		committed := SessionRecord{Identity: session.Identity, State: state}
 		sessionPayload, err := encodeSessionRegister(committed)
 		if err != nil {
@@ -1966,7 +2009,7 @@ func produceAdmission(tx Transaction, session SessionRecord, capture ExecutionCa
 			return OperationRecord{}, SessionRecord{}, graphEntry{}, err
 		}
 		committed.Revision = replaced.Revision
-		return record, committed, graphEntry{}, nil
+		return record, committed, entry, nil
 	}
 	entryID, err := newHexID()
 	if err != nil {
@@ -2113,25 +2156,29 @@ func (h *Harness) drainBuffers(c *coordinator, run *activeExecution) {
 			return
 		}
 		c.mu.Unlock()
+		kind := RequestKindMessage
+		if item.completion != nil {
+			kind = RequestKindBackgroundCompletion
+		}
 		rec, prepared, disposition, err := h.admitReserved(h.ctx, c, admissionRequest{
 			SessionID:   sessionID,
 			OperationID: item.operationID,
-			Kind:        RequestKindMessage,
+			Kind:        kind,
 			Origin:      item.origin,
 			ExtensionID: item.extensionID,
 			Content:     item.content,
+			Completion:  item.completion,
 			buffered:    item,
 		})
 		if err != nil || disposition != DispositionAdmitted || prepared == nil {
-			if item.completion != nil && err != nil { // an already admitted completion is success
-				if rerr := h.resolveCompletionFailure(c, item.completion, item.content[0].Text, item, err); rerr != nil {
-					h.recordStorageFailure(rerr)
-				}
+			if item.completion != nil { // a storage-class completion delivery failure is retained with no second write
+				h.recordStorageFailure(err)
 			}
 			// one failed delivery attempt is final for the item: the selected
 			// head leaves its buffer as the attempt's final outcome; an
 			// admission that does not adopt its prepared execution already
-			// released it
+			// released it. A refused or failed background completion is
+			// dropped exactly like a failed steering delivery.
 			c.mu.Lock()
 			dropped := c.dropBufferedLocked(item)
 			if dropped {

@@ -17,7 +17,7 @@ func TestClosedKinds(t *testing.T) {
 		harness.EntryInput:               "input",
 		harness.EntryAssistant:           "assistant",
 		harness.EntryToolResult:          "tool_result",
-		harness.EntrySignal:              "signal",
+		harness.EntryBackgroundCompletion: "background_completion",
 		harness.EntryCompaction:          "context_checkpoint",
 		harness.EntryOperationSettlement: "operation_settlement",
 	}

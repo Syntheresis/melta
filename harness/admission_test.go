@@ -159,7 +159,7 @@ func TestPreparationInputOwnsContent(t *testing.T) {
 		req.Content[0].Extra["nested"][5] = '2'
 		return validPrepared(), nil
 	})
-	prepared, _, _, cleanup, err := h.prepareExecution(context.Background(), PreparationSession{Inputs: testInputs("test")}, RequestKindMessage, content)
+	prepared, _, _, cleanup, err := h.prepareExecution(context.Background(), PreparationSession{Inputs: testInputs("test")}, RequestKindMessage, EntryRef{}, content)
 	testassert.NoError(t, err)
 	defer cleanup()
 	defer h.releasePrepared(&prepared)

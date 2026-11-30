@@ -104,7 +104,7 @@ func TestToolOutputLiveRead(t *testing.T) {
 	for {
 		page, err := r.GetHistory(ctx, caller, sessionID, nil)
 		testassert.Require(t, err == nil && time.Now().Before(deadline), "the job's completion was never delivered (%v)", err)
-		if hasRuntimeOriginInput(t, page.Items, "Background process ") {
+		if hasBackgroundCompletion(t, page.Items, "Background process ") {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)

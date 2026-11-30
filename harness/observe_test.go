@@ -427,7 +427,7 @@ func TestObserveBackgroundClocks(t *testing.T) {
 
 		col.reset()
 		{
-			err := h.DeliverBackgroundCompletion(context.Background(), testSessionID, completionID, "job done")
+			err := h.DeliverBackgroundCompletion(context.Background(), testSessionID, completionID, BackgroundCompletion{ID: jobFixtureID, Label: "job", Content: "job done"})
 			testassert.NoError(t, err)
 		}
 		facts = col.invalidations()
@@ -497,7 +497,7 @@ func TestObserveBackgroundClocks(t *testing.T) {
 		testassert.NoError(t, err)
 		completions := map[string]string{}
 		stopper := &gatedJobStopper{deliver: func(sessionID, jobID string) {
-			h.DeliverBackgroundCompletion(context.Background(), sessionID, completions[jobID], "job done")
+			h.DeliverBackgroundCompletion(context.Background(), sessionID, completions[jobID], BackgroundCompletion{ID: jobID, Label: "job", Content: "job done"})
 		}}
 		h.deps.Jobs = stopper
 		{

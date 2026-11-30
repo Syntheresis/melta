@@ -179,16 +179,31 @@ func TestRequestSourceTwoSequentialCompactions(t *testing.T) {
 	assertProjectionEqual(t, got, want)
 }
 
-// projectionSignal returns one operationless background_completion signal
-// fixture entry with the given identity and sequence — the exact shape a
-// closed-path completion commits.
-func projectionSignal(entryID string, sequence int64) testEntry {
-	v := validBackgroundCompletionEntry()
-	v.EntryID = entryID
+// projectionCompletion appends one terminal background_completion Operation
+// owning one completion entry at the given sequence and returns the completion
+// entry plus its settlement entry, so the caller places both in sequence order.
+func projectionCompletion(fixture *testGraph, entryID string, sequence int64, settlementID string, settlementSequence int64) (testEntry, testEntry) {
+	op := validOperationRecord()
+	op.Admission.OperationID = "op-completion"
+	op.Admission.RequestKind = RequestKindBackgroundCompletion
+	op.Admission.AdmittedEntry = EntryRef{}
+	stamped := testTime
+	op.State.Status = OperationSuccess
+	op.State.SettledAt = &stamped
+	op.State.Terminal = &OperationTerminal{SettlementEntry: EntryRef{SessionID: testSessionID, EntryID: settlementID}}
+	settlement := validSettlementEntry()
+	settlement.EntryID = settlementID
+	settlement.OperationID = "op-completion"
+	completion := validBackgroundCompletionEntry("op-completion")
+	completion.EntryID = entryID
+	fixture.ops = append(fixture.ops, op)
 	return testEntry{
-		env:    Entry{SessionID: testSessionID, ID: entryID, Kind: EntrySignal, Sequence: sequence, CommittedAt: testTime},
-		signal: &v,
-	}
+			env:                  Entry{SessionID: testSessionID, ID: entryID, OperationID: "op-completion", Kind: EntryBackgroundCompletion, Sequence: sequence, CommittedAt: testTime},
+			backgroundCompletion: &completion,
+		}, testEntry{
+			env:        Entry{SessionID: testSessionID, ID: settlementID, OperationID: "op-completion", Kind: EntryOperationSettlement, Sequence: settlementSequence, CommittedAt: testTime},
+			settlement: &settlement,
+		}
 }
 
 // TestRequestSourceProjectsEntriesAfterTheBoundary proves the frozen-boundary
@@ -200,8 +215,9 @@ func projectionSignal(entryID string, sequence int64) testEntry {
 func TestRequestSourceProjectsEntriesAfterTheBoundary(t *testing.T) {
 	t.Run("the entry between the boundary target and the compaction projects", func(t *testing.T) {
 		fixture := validTestGraph()
-		fixture.entries = append(fixture.entries, projectionSignal(hexID(3), 3), projectionCompaction(hexID(4), hexID(2), 4))
-		laterInput, laterSettlement, laterOp := projectionFollowUp(hexID(5), "op-2", "later", hexID(6), 5, 6)
+		completion, completionSettlement := projectionCompletion(fixture, hexID(3), 3, hexID(5), 5)
+		fixture.entries = append(fixture.entries, completion, projectionCompaction(hexID(4), hexID(2), 4), completionSettlement)
+		laterInput, laterSettlement, laterOp := projectionFollowUp(hexID(6), "op-2", "later", hexID(7), 6, 7)
 		fixture.entries = append(fixture.entries, laterInput, laterSettlement)
 		fixture.ops = append(fixture.ops, laterOp)
 		fixture.session.State.CheckpointEntryID = hexID(4)
@@ -211,7 +227,7 @@ func TestRequestSourceProjectsEntriesAfterTheBoundary(t *testing.T) {
 		want := []model.Message{
 			mustSystemMessage(t, "system"),
 			wantSummaryMessage(t, *fixture.entries[3].compaction),
-			mustInputMessage(t, "<system-signal>Task completed.</system-signal>"),
+			mustInputMessage(t, backgroundCompletionText(BackgroundCompletion{ID: otherSession(), Label: "child", Content: "Task completed."})),
 			mustInputMessage(t, "later"),
 		}
 		assertProjectionEqual(t, got, want)

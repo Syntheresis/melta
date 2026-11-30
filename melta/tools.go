@@ -12,7 +12,7 @@ import (
 // Harness methods. An owned Session start is a declared native host service,
 // never a Go callback on this interface.
 type BackgroundServices interface {
-	StartJob(ctx context.Context, jobID string, spawn func(ctx context.Context, deliver func(content string) error) error) error
+	StartJob(ctx context.Context, jobID string, spawn func(ctx context.Context, deliver func(harness.BackgroundCompletion) error) error) error
 }
 
 // backgroundBridge is the one-field holder of the Melta's Harness. It is
@@ -29,12 +29,12 @@ type boundBackground struct {
 	sessionID string
 }
 
-func (b *boundBackground) StartJob(ctx context.Context, jobID string, spawn func(context.Context, func(string) error) error) error {
+func (b *boundBackground) StartJob(ctx context.Context, jobID string, spawn func(context.Context, func(harness.BackgroundCompletion) error) error) error {
 	var forwarded func(context.Context, string) error
 	if spawn != nil {
 		forwarded = func(spawnCtx context.Context, completionID string) error {
-			return spawn(spawnCtx, func(content string) error {
-				return b.bridge.h.DeliverBackgroundCompletion(context.Background(), b.sessionID, completionID, content)
+			return spawn(spawnCtx, func(completion harness.BackgroundCompletion) error {
+				return b.bridge.h.DeliverBackgroundCompletion(context.Background(), b.sessionID, completionID, completion)
 			})
 		}
 	}

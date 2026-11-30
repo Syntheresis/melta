@@ -20,27 +20,30 @@ type PendingInput struct {
 }
 
 // BackgroundMemberView is one process-local member of a Session's background
-// ownership group: the same Kind/ID domain a background_completion signal
-// records as its related member. The list disappears on Runtime loss; it is
-// informational history, never resolved across Sessions.
-type BackgroundMemberView = RelatedMember
+// ownership group: the member kind and identity a background completion
+// record carries. The list disappears on Runtime loss; it is informational
+// history, never resolved across Sessions.
+type BackgroundMemberView struct {
+	Kind string
+	ID   string
+}
 
 // HistoryFact is one validated committed history entry of a Session: the
 // immutable envelope identity plus exactly one typed payload member selected
 // by Kind. Every payload is the owned validated value decoded from the
 // Session's graph.
 type HistoryFact struct {
-	EntryID     string
-	OperationID string
-	Sequence    int64
-	CommittedAt time.Time
-	Kind        EntryKind
-	Input       *InputEntry
-	Assistant   *AssistantEntry
-	ToolResult  *ToolResultEntry
-	Signal      *SignalEntry
-	Checkpoint  *ContextCheckpointEntry
-	Settlement  *OperationSettlementEntry
+	EntryID              string
+	OperationID          string
+	Sequence             int64
+	CommittedAt          time.Time
+	Kind                 EntryKind
+	Input                *InputEntry
+	Assistant            *AssistantEntry
+	ToolResult           *ToolResultEntry
+	BackgroundCompletion *BackgroundCompletionEntry
+	Checkpoint           *ContextCheckpointEntry
+	Settlement           *OperationSettlementEntry
 }
 
 // SessionHeader is one owned metadata read of one Session: the identity and
@@ -227,7 +230,7 @@ func captureSessionReadLocked(c *coordinator) SessionReadView {
 			OperationID: item.operationID,
 			Origin:      item.origin,
 			ExtensionID: item.extensionID,
-			Content:     ownContentParts(item.content),
+			Content:     ownContentParts(item.pendingContent()),
 		})
 	}
 	for _, item := range c.queued {
@@ -235,7 +238,7 @@ func captureSessionReadLocked(c *coordinator) SessionReadView {
 			OperationID: item.operationID,
 			Origin:      item.origin,
 			ExtensionID: item.extensionID,
-			Content:     ownContentParts(item.content),
+			Content:     ownContentParts(item.pendingContent()),
 		})
 	}
 	if c.group != nil {
@@ -497,8 +500,8 @@ func entryPayloadKind(entry graphEntry) (EntryKind, bool) {
 		return EntryAssistant, true
 	case entry.ToolResult != nil:
 		return EntryToolResult, true
-	case entry.Signal != nil:
-		return EntrySignal, true
+	case entry.BackgroundCompletion != nil:
+		return EntryBackgroundCompletion, true
 	case entry.Compaction != nil:
 		return EntryCompaction, true
 	case entry.Settlement != nil:
@@ -528,8 +531,8 @@ func ownHistoryFact(entry graphEntry) (HistoryFact, bool) {
 		fact.Assistant = ownAssistantPayload(*entry.Assistant)
 	case EntryToolResult:
 		fact.ToolResult = ownToolResultPayload(*entry.ToolResult)
-	case EntrySignal:
-		fact.Signal = ownSignalPayload(*entry.Signal)
+	case EntryBackgroundCompletion:
+		fact.BackgroundCompletion = ownBackgroundCompletionPayload(*entry.BackgroundCompletion)
 	case EntryCompaction:
 		fact.Checkpoint = ownCheckpointPayload(*entry.Compaction)
 	case EntryOperationSettlement:
@@ -601,16 +604,8 @@ func ownToolResultPayload(v toolResultEntry) *toolResultEntry {
 	return &out
 }
 
-func ownSignalPayload(v signalEntry) *signalEntry {
+func ownBackgroundCompletionPayload(v backgroundCompletionEntry) *backgroundCompletionEntry {
 	out := v
-	if v.RelatedOperation != nil {
-		ref := *v.RelatedOperation
-		out.RelatedOperation = &ref
-	}
-	if v.RelatedMember != nil {
-		member := *v.RelatedMember
-		out.RelatedMember = &member
-	}
 	return &out
 }
 

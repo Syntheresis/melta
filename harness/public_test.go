@@ -258,6 +258,12 @@ func (s *scriptModel) releaseGate() {
 // execution (or the per-call prepare hook's result) and signals the
 // preparation arrival. The conversation effect defaults to the script's own
 // effect and the compact callback to the resolved conversation callback.
+// publicJobStopper is the inert Jobs seam for public fixtures that need a
+// background member without a real job process.
+type publicJobStopper struct{}
+
+func (publicJobStopper) StopJob(string, string) {}
+
 type publicFixture struct {
 	h       *harness.Harness
 	store   harness.Storage
@@ -3761,12 +3767,22 @@ func rawToolResultPayload(sessionID, entryID, operationID, assistantEntryID, cal
 		sessionID, entryID, operationID, sessionID, assistantEntryID, callID)
 }
 
-// rawSignalPayload builds one owned interruption signal entry payload related
-// to its owning Operation.
-func rawSignalPayload(sessionID, entryID, operationID string) string {
+// rawBackgroundCompletionPayload builds one owned background completion entry
+// payload.
+func rawBackgroundCompletionPayload(sessionID, entryID, operationID string) string {
 	return fmt.Sprintf(
-		`{"session_id":%q,"entry_id":%q,"operation_id":%q,"signal":"interruption","related_operation":{"session_id":%q,"operation_id":%q},"content":"Operation interrupted."}`,
-		sessionID, entryID, operationID, sessionID, operationID)
+		`{"session_id":%q,"entry_id":%q,"operation_id":%q,"id":%q,"label":"child","content":"Task completed."}`,
+		sessionID, entryID, operationID, sessionID)
+}
+
+// rawRunningBackgroundCompletionOperationPayload builds one quiet running
+// background_completion Operation register payload admitting no input entry.
+func rawRunningBackgroundCompletionOperationPayload(sessionID, operationID string) string {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	admission := strings.Replace(rawCompactAdmission(sessionID, operationID), `"request_kind":"compact"`, `"request_kind":"background_completion"`, 1)
+	return fmt.Sprintf(
+		`{"admission":%s,"state":{"status":"running","started_at":%q,"pending_tool_calls":[],"usage":{"by_model":[]}}}`,
+		admission, now)
 }
 
 // rawSettlementPayload builds one successful settlement entry payload.
@@ -3867,15 +3883,14 @@ func seedCorruptSiblingWithResult(t *testing.T, store harness.Storage) string {
 	return sessionID
 }
 
-// seedCorruptSiblingWithSignal seeds the valid target graph carrying one owned
-// interruption signal related to its own running Operation.
-func seedCorruptSiblingWithSignal(t *testing.T, store harness.Storage) string {
+// seedCorruptSiblingWithCompletion seeds the valid target graph carrying one
+// completion entry owned by its own running background_completion Operation.
+func seedCorruptSiblingWithCompletion(t *testing.T, store harness.Storage) string {
 	t.Helper()
-	sessionID, entryID, signalID := newRawSessionID(t), newRawSessionID(t), newRawSessionID(t)
+	sessionID, completionID := newRawSessionID(t), newRawSessionID(t)
 	insertRawRegister(t, store, harness.RegisterKey{SessionID: sessionID, Kind: harness.RegisterSession}, rawSessionRegister(sessionID, "op-1"))
-	insertRawEntry(t, store, sessionID, entryID, "op-1", harness.EntryInput, rawInputEntryPayload(sessionID, entryID, "op-1"))
-	insertRawEntry(t, store, sessionID, signalID, "op-1", harness.EntrySignal, rawSignalPayload(sessionID, signalID, "op-1"))
-	insertRawRegister(t, store, harness.RegisterKey{SessionID: sessionID, Kind: harness.RegisterOperation, OperationID: "op-1"}, rawRunningOperationPayload(sessionID, "op-1", entryID))
+	insertRawEntry(t, store, sessionID, completionID, "op-1", harness.EntryBackgroundCompletion, rawBackgroundCompletionPayload(sessionID, completionID, "op-1"))
+	insertRawRegister(t, store, harness.RegisterKey{SessionID: sessionID, Kind: harness.RegisterOperation, OperationID: "op-1"}, rawRunningBackgroundCompletionOperationPayload(sessionID, "op-1"))
 	return sessionID
 }
 
@@ -4560,7 +4575,7 @@ func TestPublicRecoverCorruptSibling(t *testing.T) {
 		{name: "input", seed: seedCorruptSiblingRunning, kind: harness.EntryInput, container: "content", wrong: `{}`},
 		{name: "assistant", seed: seedCorruptSiblingPendingCall, kind: harness.EntryAssistant, container: "source", wrong: `"prov/gpt-x"`},
 		{name: "tool_result", seed: seedCorruptSiblingWithResult, kind: harness.EntryToolResult, container: "assistant_entry", wrong: `"x"`},
-		{name: "signal", seed: seedCorruptSiblingWithSignal, kind: harness.EntrySignal, container: "related_operation", wrong: `[]`},
+		{name: "background_completion", seed: seedCorruptSiblingWithCompletion, kind: harness.EntryBackgroundCompletion, container: "label", wrong: `0`},
 		{name: "operation_settlement", seed: seedCorruptSiblingSettled, kind: harness.EntryOperationSettlement, container: "usage", wrong: `0`},
 	}
 	wireMutations := []struct {
@@ -5098,7 +5113,7 @@ func TestPublicForkCopiesPrefixAndAdmits(t *testing.T) {
 			}
 			return script.effect(ctx, req, extra)
 		}
-		f := newPublicFixture(t, store, script, nil)
+		f := newPublicFixtureWithJobs(t, store, publicJobStopper{}, script, nil, nil)
 		f.prepareHook = func(_ int, _ harness.PreparationRequest) (harness.PreparedExecution, error) {
 			exec := publicExecutionOver(conversation, conversation, func(ctx context.Context, call model.ToolCall) harness.ToolOutcome {
 				return harness.ToolOutcome{
@@ -5124,6 +5139,18 @@ func TestPublicForkCopiesPrefixAndAdmits(t *testing.T) {
 		<-parked         // the second attempt parks
 		testassert.NoError(t, f.h.Interrupt(ctx, source))
 		awaitTerminal(t, f.h, source, "op-1")
+		{
+			var completionID string
+			err := f.h.StartJob(ctx, source, "deadbeef", func(_ context.Context, id string) error {
+				completionID = id
+				return nil
+			})
+			testassert.NoError(t, err)
+			err = f.h.DeliverBackgroundCompletion(ctx, source, completionID, harness.BackgroundCompletion{ID: "deadbeef", Label: "job", Content: "job report"})
+			testassert.NoError(t, err)
+			<-f.prepare // the completion admission's preparation
+			awaitTerminal(t, f.h, source, completionID)
+		}
 		{
 			_, err := f.h.Submit(ctx, harness.SubmitRequest{
 				SessionID:   source,
@@ -5177,7 +5204,8 @@ func TestPublicForkCopiesPrefixAndAdmits(t *testing.T) {
 		<-forkScript.arrived // the destination execution reached its model boundary
 		{
 			got := texts(forkScript.seen()[0])
-			testassert.Require(t, len(got) == 5 && got[0] == "system" && got[1] == "hello" && got[2] == "done" && got[3] == "ran call-1" && got[4] == "fork input", "fork projection = %v, want the copied prefix before the fork input", got)
+			wantCompletion := "<background-completion id=\"deadbeef\" label=\"job\">\njob report\n</background-completion>"
+			testassert.Require(t, len(got) == 7 && got[0] == "system" && got[1] == "hello" && got[2] == "done" && got[3] == "ran call-1" && got[4] == wantCompletion && got[5] == "done" && got[6] == "fork input", "fork projection = %v, want the copied completion prefix before the fork input", got)
 		}
 		forkScript.releaseGate()
 		awaitTerminal(t, f2.h, dest, "fork-1") // the fork turn's settlement commits before the convergence cancellation
@@ -5195,20 +5223,20 @@ func TestPublicForkCopiesPrefixAndAdmits(t *testing.T) {
 		// the destination carries exactly the copied prefix, then the fresh
 		// user-origin admission input and the fork's model-originated terminal
 		entries := recoverEntries(t, store, dest)
-		wantKinds := []harness.EntryKind{harness.EntryInput, harness.EntryAssistant, harness.EntryToolResult, harness.EntryInput, harness.EntryOperationSettlement}
-		testassert.Require(t, len(entries) == len(wantKinds), "destination entries = %d, want the %d copied prefix entries, the fork admission, and the fork's settled turn", len(entries), 3)
+		wantKinds := []harness.EntryKind{harness.EntryInput, harness.EntryAssistant, harness.EntryToolResult, harness.EntryBackgroundCompletion, harness.EntryAssistant, harness.EntryInput, harness.EntryOperationSettlement}
+		testassert.Require(t, len(entries) == len(wantKinds), "destination entries = %d, want the %d copied prefix entries, the fork admission, and the fork's settled turn", len(entries), 5)
 		sourceIDs := map[string]bool{}
 		for _, entry := range before.entries {
 			sourceIDs[entry.ID] = true
 		}
 		for i, entry := range entries {
 			testassert.Require(t, entry.Kind == wantKinds[i] && entry.SessionID == dest, "destination entry %d is a %s entry, want %s; destination entry %d addresses session %q", i, entry.Kind, wantKinds[i], i, entry.SessionID)
-			if i < 3 { // copied prefix entries are operationless and freshly identified
+			if i < 5 { // copied prefix entries are operationless and freshly identified
 				testassert.Require(t, entry.OperationID == "", "copied entry %s carries operation %q, want no source ownership", entry.ID, entry.OperationID)
 				testassert.Require(t, !sourceIDs[entry.ID], "copied entry %s reuses a source identity", entry.ID)
 			}
 		}
-		testassert.Require(t, entries[3].OperationID == "fork-1", "fork admission entry = %+v, want it owned by fork-1", entries[3])
+		testassert.Require(t, entries[5].OperationID == "fork-1", "fork admission entry = %+v, want it owned by fork-1", entries[5])
 		var copiedInput struct {
 			Origin string `json:"origin"`
 		}
@@ -5250,11 +5278,21 @@ func TestPublicForkCopiesPrefixAndAdmits(t *testing.T) {
 		testassert.Require(t, copiedResult.AssistantEntry.SessionID == dest && copiedResult.AssistantEntry.EntryID == entries[1].ID && copiedResult.ToolCallID == "call-1" && string(copiedResult.Metadata) == `{ "n" : [1, 1.0, 1e0, 9007199254740993], "s" : "<>&" }`, "copied result reference = %+v, want it rewritten inside the copied prefix; copied result metadata = %s, want the source metadata preserved verbatim", copiedResult.AssistantEntry, copiedResult.Metadata)
 		testassert.Require(t, string(copiedResult.NormalizedArguments) == `{"x":1}`, "copied result arguments = %s", copiedResult.NormalizedArguments)
 		testassert.Require(t, copiedResult.Implementation != nil && copiedResult.Implementation.ID == "echo", "copied implementation = %+v", copiedResult.Implementation)
+		var copiedCompletion struct {
+			ID      string `json:"id"`
+			Label   string `json:"label"`
+			Content string `json:"content"`
+		}
+		{
+			err := json.Unmarshal(entries[3].Payload, &copiedCompletion)
+			testassert.NoError(t, err)
+		}
+		testassert.Require(t, copiedCompletion.ID == "deadbeef" && copiedCompletion.Label == "job" && copiedCompletion.Content == "job report", "copied completion = %+v, want the source member identity, label and content", copiedCompletion)
 		var admission struct {
 			Origin string `json:"origin"`
 		}
 		{
-			err := json.Unmarshal(entries[3].Payload, &admission)
+			err := json.Unmarshal(entries[5].Payload, &admission)
 			testassert.NoError(t, err)
 		}
 		testassert.Equal(t, admission.Origin, "user")
@@ -6150,7 +6188,7 @@ func TestPublicForkAcrossCompaction(t *testing.T) {
 				break
 			}
 			switch entry.Kind {
-			case harness.EntryInput, harness.EntryAssistant, harness.EntryToolResult, harness.EntrySignal, harness.EntryCompaction:
+			case harness.EntryInput, harness.EntryAssistant, harness.EntryToolResult, harness.EntryBackgroundCompletion, harness.EntryCompaction:
 				expectedCopied = append(expectedCopied, entry)
 			}
 		}

@@ -20,6 +20,7 @@ import (
 
 	"github.com/Syntheresis/melta/extension"
 	"github.com/Syntheresis/melta/harness"
+	"github.com/Syntheresis/melta/internal/jobs"
 	"github.com/Syntheresis/melta/internal/snapshot"
 	"github.com/Syntheresis/melta/internal/testassert"
 	"github.com/Syntheresis/melta/model"
@@ -1090,6 +1091,7 @@ func TestCodeGroupsOwnershipTable(t *testing.T) {
 		{EntryID: "entry-runtime", OperationID: "op-runtime", Kind: harness.EntryInput, InputOrigin: harness.InputOriginRuntime},
 		{EntryID: "entry-settlement", OperationID: "op-runtime", Kind: harness.EntryOperationSettlement},
 		{EntryID: "entry-plugin", OperationID: "op-plugin", Kind: harness.EntryInput, InputOrigin: harness.InputOriginPlugin},
+		{EntryID: "entry-completion", OperationID: "op-completion", Kind: harness.EntryBackgroundCompletion},
 	}
 	groups := codeGroups(headers)
 	want := []codeGroup{
@@ -1097,7 +1099,7 @@ func TestCodeGroupsOwnershipTable(t *testing.T) {
 		{operationID: "op-runtime", entryID: "entry-runtime"},
 		{operationID: "op-plugin", entryID: "entry-plugin"},
 	}
-	testassert.Require(t, reflect.DeepEqual(groups, want), "codeGroups = %+v, want the three owned inputs in header order (copied and non-input kinds excluded)", groups)
+	testassert.Require(t, reflect.DeepEqual(groups, want), "codeGroups = %+v, want the three owned inputs in header order (copied, completion and non-input kinds excluded)", groups)
 }
 
 // TestCopiedForkInputNeverBecomesRewindGroup proves the fork/rewind
@@ -1493,7 +1495,7 @@ func TestBackgroundWakeOpenerWaitsForRestoreInterval(t *testing.T) {
 			})
 		}))
 		testassert.NoError(t, r.withHarness(context.Background(), func(ctx context.Context, h *harness.Harness) error {
-			return h.DeliverBackgroundCompletion(ctx, session, completionID, "job report")
+			return h.DeliverBackgroundCompletion(ctx, session, completionID, harness.BackgroundCompletion{ID: "0a1b2c3d", Label: "job", Content: "job report"})
 		}))
 
 		awaitOpenerRegistered(t, r, session) // the wake's opener is the registered waiter
@@ -1516,6 +1518,72 @@ func TestBackgroundWakeOpenerWaitsForRestoreInterval(t *testing.T) {
 		releaseGate()
 		awaitOperation(t, r, session, completionID, harness.OperationSuccess)
 		awaitNoRegistryEntries(t, r, "the settled wake")
+	})
+}
+
+// TestBackgroundCompletionTurnOwnsCodeGroupAndCommandReport proves the turn
+// semantics of a completion's Operation on the production-wired fixture: the
+// tools receive the Session's latest owned input as their turn entry, so
+// write_file's snapshot lands in that input's code group, and a background
+// command's completion reaches the same Session as its own completion item.
+func TestBackgroundCompletionTurnOwnsCodeGroupAndCommandReport(t *testing.T) {
+	eachPrepStore(t, func(t *testing.T, store harness.Storage) {
+		e := newOwnerEnv(t)
+		writeAgentDefinitions(t, e.configPath, projectionAgentsDocument)
+		e.fixtureStore(store)
+		e.fixtureJobs(jobs.New(t.TempDir()))
+		r, err := e.open(context.Background())
+		testassert.NoError(t, err)
+		defer closeProjectionRuntime(r)
+		workspace := filepath.Join(e.home, "turn-ws")
+		testassert.NoError(t, os.MkdirAll(workspace, 0o700))
+		session := projectionSession(t, r, workspace, "solo").Identity.SessionID
+
+		e.server.setScript(func(context.Context, string) []string { return textTurnEvents("first") })
+		submitCodeOperation(t, r, session, "op-1", "turn")
+
+		// The completion's Operation writes one file and starts one real
+		// background command; every later request (the tool continuation and
+		// the job completion's own Operation) is a plain text turn.
+		e.server.setScript(func(_ context.Context, body string) []string {
+			if strings.Contains(body, "Background process") || lastMessageRole(body) == "tool" {
+				return textTurnEvents("done")
+			}
+			return []string{
+				`{"choices":[{"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call-w","type":"function","function":{"name":"write_file","arguments":"{\"path\":\"turn.txt\",\"content\":\"written\"}"}},{"index":1,"id":"call-c","type":"function","function":{"name":"run_command","arguments":"{\"command\":\"printf hi\",\"background\":true}"}}]},"finish_reason":null}]}`,
+				`{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+			}
+		})
+
+		var completionID string
+		testassert.NoError(t, r.withHarness(context.Background(), func(ctx context.Context, h *harness.Harness) error {
+			return h.StartJob(ctx, session, "0a1b2c3d", func(_ context.Context, id string) error {
+				completionID = id
+				return nil
+			})
+		}))
+		testassert.NoError(t, r.withHarness(context.Background(), func(ctx context.Context, h *harness.Harness) error {
+			return h.DeliverBackgroundCompletion(ctx, session, completionID, harness.BackgroundCompletion{ID: "0a1b2c3d", Label: "job", Content: "wake"})
+		}))
+		awaitOperation(t, r, session, completionID, harness.OperationSuccess)
+		awaitIdleSession(t, r, session)
+
+		// The file change belongs to the turn input's group: op-1 is the only
+		// owned input and the completion's Operation forms no group of its own.
+		groups, err := r.ListSessionCodeSnapshots(context.Background(), testCaller(r), session)
+		testassert.NoError(t, err)
+		testassert.Require(t, len(groups) == 1 && groups[0].OperationId == "op-1" && len(groups[0].Files) == 1 && filepath.Base(groups[0].Files[0].Path) == "turn.txt", "code snapshot groups = %+v, want the completion's write in the op-1 turn group only", groups)
+
+		// The background command's own completion reaches the same Session.
+		deadline := time.Now().Add(15 * time.Second)
+		for {
+			items := projectSessionItems(t, r, session)
+			if hasBackgroundCompletion(t, items, "Background process ") {
+				break
+			}
+			testassert.Require(t, time.Now().Before(deadline), "the command completion never reached the Session: %s", itemKinds(t, items))
+			time.Sleep(10 * time.Millisecond)
+		}
 	})
 }
 

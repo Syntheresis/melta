@@ -64,8 +64,8 @@ func wireItemID(t *testing.T, item protocol.ConversationItem) string {
 		v, err := item.AsAssistantItem()
 		testassert.NoError(t, err)
 		return v.ItemId
-	case "signal":
-		v, err := item.AsSignalItem()
+	case "background_completion":
+		v, err := item.AsBackgroundCompletionItem()
 		testassert.NoError(t, err)
 		return v.ItemId
 	case "context_checkpoint":
@@ -767,8 +767,8 @@ func pendingText(t *testing.T, member protocol.PendingInput) string {
 // with its own active Operation and job membership, the parent's hydration
 // carries the child background member that vanishes when the child settles,
 // and every hydration member equals the separate single-snapshot producers'
-// reads at the same stable state. The delivered runtime-origin completion
-// input is committed non-user history: it never resolves as a fork boundary.
+// reads at the same stable state. The delivered background completion is
+// committed history but never resolves as a fork boundary.
 func TestHydrationRootChildCoherence(t *testing.T) {
 	eachPrepStore(t, func(t *testing.T, store harness.Storage) {
 		stopper := newLifecycleStopper()
@@ -827,28 +827,31 @@ func TestHydrationRootChildCoherence(t *testing.T) {
 		for {
 			rootHydration, err = bg.r.GetHydration(context.Background(), testCaller(bg.r), root)
 			testassert.NoError(t, err)
-			if hasRuntimeOriginInput(t, rootHydration.Conversation.Items, "child finished") {
+			if hasBackgroundCompletion(t, rootHydration.Conversation.Items, "child finished") {
 				break
 			}
 			if time.Now().After(deadline) {
-				t.Fatalf("root conversation = %s, want the runtime-origin completion input", itemKinds(t, rootHydration.Conversation.Items))
+				t.Fatalf("root conversation = %s, want the background completion item", itemKinds(t, rootHydration.Conversation.Items))
 			}
 			time.Sleep(5 * time.Millisecond)
 		}
 		testassert.Require(t, len(rootHydration.Background) == 0, "root background after completion = %+v, want the finished member gone", rootHydration.Background)
 
-		// The delivered runtime-origin input is committed canonical history:
-		// source origin is attribution only, so its item is an ordinary fork
-		// boundary.
+		// The delivered completion is committed canonical history but never a
+		// fork boundary.
 		facts, _ := historyThroughRuntime(t, bg.r, root)
+		completions := 0
 		for _, fact := range facts {
-			if fact.Kind == harness.EntryInput && fact.Input.Origin == harness.InputOriginRuntime {
-				{
-					resolved, err := resolveBoundaryEntry(root, historyViewThroughRuntime(t, bg.r, root).HistoryHeaders(), projectItemID(root, fact.EntryID))
-					testassert.Require(t, err == nil && resolved == fact.EntryID, "runtime-origin boundary = (%q, %v), want the committed input %q", resolved, err, fact.EntryID)
-				}
+			if fact.Kind != harness.EntryBackgroundCompletion {
+				continue
+			}
+			completions++
+			{
+				_, err := resolveBoundaryEntry(root, historyViewThroughRuntime(t, bg.r, root).HistoryHeaders(), projectItemID(root, fact.EntryID))
+				testassert.Require(t, err != nil, "background completion %q resolved as a fork boundary", fact.EntryID)
 			}
 		}
+		testassert.Require(t, completions == 1, "root completions = %d, want the child's one completion", completions)
 
 		// The equality oracle at the settled stable state: every hydration
 		// member equals its own narrow producer's read of the same state.

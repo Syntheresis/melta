@@ -200,10 +200,10 @@ func renderItems(items []protocol.ConversationItem, width int) string {
 					b.WriteString(terminal.RenderToolResult(call.Name, call.Arguments, content, *call.Status == protocol.ToolCallStatusSuccess, call.Evidence != nil && *call.Evidence == protocol.Unknown, false, width, metadata))
 				}
 			}
-		case "signal":
-			s, err := item.AsSignalItem()
+		case "background_completion":
+			completion, err := item.AsBackgroundCompletionItem()
 			if err == nil {
-				b.WriteString(terminal.RenderSystemMsg(s.Content))
+				b.WriteString(terminal.RenderSystemMsg(completion.Content))
 			}
 		case "context_checkpoint":
 			checkpoint, err := item.AsCheckpointItem()

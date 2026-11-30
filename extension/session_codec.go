@@ -17,6 +17,7 @@ type sessionStartDocument struct {
 	Inputs       harness.SessionInputs  `json:"inputs"`
 	InitialState json.RawMessage        `json:"initial_state,omitempty"`
 	Input        []protocol.ContentPart `json:"input"`
+	Label        string                 `json:"label,omitempty"`
 	Report       bool                   `json:"report"`
 	OutputLimit  int                    `json:"output_limit"`
 }
@@ -54,6 +55,10 @@ func encodeSessionStart(start SessionStart) (json.RawMessage, error) {
 	report, _ := json.Marshal(start.Report)
 	limit, _ := json.Marshal(start.OutputLimit)
 	members := map[string]json.RawMessage{"inputs": inputs, "input": writeArray(input), "report": report, "output_limit": limit}
+	if start.Label != "" {
+		label, _ := json.Marshal(start.Label)
+		members["label"] = label
+	}
 	if len(start.InitialState) != 0 {
 		if !json.Valid(start.InitialState) {
 			return nil, errors.New("initial state is not one JSON value")
@@ -75,7 +80,7 @@ func DecodeSessionStart(raw json.RawMessage) (SessionStart, error) {
 	if err != nil {
 		return SessionStart{}, err
 	}
-	start := SessionStart{Inputs: document.Inputs, InitialState: harness.SessionStateValue(document.InitialState), Report: document.Report, OutputLimit: document.OutputLimit}
+	start := SessionStart{Inputs: document.Inputs, InitialState: harness.SessionStateValue(document.InitialState), Label: document.Label, Report: document.Report, OutputLimit: document.OutputLimit}
 	if len(input) != 0 {
 		start.Input = input
 	}

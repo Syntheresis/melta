@@ -68,12 +68,6 @@
     if (href) BrowserOpenURL(href);
   }
 
-  function signalLabel(item) {
-    if (item.subtype === 'interruption') return 'Interrupted';
-    if (item.subtype === 'background_completion') return 'Background completed';
-    return 'Signal';
-  }
-
   function endLabel(item) {
     if (item.status === 'success') return 'completed';
     return item.status || '';
@@ -81,12 +75,6 @@
 
   function toolCalls(item) {
     return item.tool_calls || [];
-  }
-
-  function relatedText(item) {
-    const member = item.related_member;
-    if (!member) return '';
-    return member.kind === 'job' ? `job ${member.id}` : `child ${member.id}`;
   }
 
   let renderedMarkdown = new Map();
@@ -131,10 +119,9 @@
           <div class="opaque-field"><span class="opaque-label">extra</span> {JSON.stringify(item.extra)}</div>
         {/if}
       </div>
-    {:else if item.kind === 'signal'}
+    {:else if item.kind === 'background_completion'}
       <div class="system-msg">
-        <span class="signal-label">{signalLabel(item)}</span>
-        {#if relatedText(item)}<span class="signal-related"> ({relatedText(item)})</span>{/if}
+        <span class="signal-label">Background completed</span>
         {#if item.content}<div class="signal-content">{item.content}</div>{/if}
       </div>
     {:else if item.kind === 'context_checkpoint'}

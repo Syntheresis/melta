@@ -158,11 +158,11 @@ func TestFinalReleaseLeavesNoIdleGraph(t *testing.T) {
 	// delivered execution's own use releases as it settles, leaving no
 	// resident graph behind.
 	{
-		err := h.DeliverBackgroundCompletion(ctx, subject, completionID, "job done")
+		err := h.DeliverBackgroundCompletion(ctx, subject, completionID, BackgroundCompletion{ID: jobFixtureID, Label: "job", Content: "job done"})
 		testassert.NoError(t, err)
 	}
 	{
-		got := runtimeInputTextRaw(t, store, subject)
+		got := deliveredCompletionText(t, store, subject)
 		testassert.Equal(t, got, "job done")
 	}
 	assertMemberCount(t, subjectC, 0)
@@ -311,7 +311,7 @@ func TestStopAllExcludesNeverLoadedLatchedCells(t *testing.T) {
 
 	completions := map[string]string{}
 	h.deps.Jobs = &gatedJobStopper{deliver: func(sessionID, jobID string) {
-		_ = h.DeliverBackgroundCompletion(context.Background(), sessionID, completions[jobID], "job done")
+		_ = h.DeliverBackgroundCompletion(context.Background(), sessionID, completions[jobID], BackgroundCompletion{ID: jobID, Label: "job", Content: "job done"})
 	}}
 	root := createSession(t, h)
 	{
@@ -330,7 +330,7 @@ func TestStopAllExcludesNeverLoadedLatchedCells(t *testing.T) {
 		testassert.Require(t, len(got) == 1 && got[0] == root+"/"+jobFixtureID, "StopJob calls = %v, want the established root's one member", got)
 	}
 	{
-		got := runtimeInputTextRaw(t, store, root)
+		got := deliveredCompletionText(t, store, root)
 		testassert.Equal(t, got, "job done")
 	}
 	h.mu.Lock()
@@ -427,13 +427,13 @@ func newCancelledCompletionFixture(t *testing.T, storage Storage, store *graphSt
 // the member-finish ordering and the settlement context close together: a
 // child Session owns a live Job member and its own pending completion, the
 // Harness is canceled, and the child's graph is not resident when the member
-// finish triggers the settlement. The child's terminal completion still
-// renders and reaches the parent as its durable closed-path record instead of
-// being abandoned; a storage failure on that settlement's graph reload is
-// retained and reported by Wait, with no retry, fallback write, or silent
-// abandonment.
+// finish triggers the settlement. Nothing is committed for the closing
+// Harness: the job completion is refused, the child's own report is refused,
+// and the pending obligation is consumed. A storage failure on the
+// settlement's graph reload is retained and reported by Wait, with no retry,
+// fallback write, or silent abandonment.
 func TestCancelledMemberFinishSettlesTheChildCompletion(t *testing.T) {
-	t.Run("the settlement delivers the durable closed-path record", func(t *testing.T) {
+	t.Run("the closing Harness commits nothing", func(t *testing.T) {
 		store := completionChildGraph(completionParentID, false, OperationSuccess, "", "child text").storage(t)
 		f := newCancelledCompletionFixture(t, cancelledReadStore{Storage: store}, store)
 
@@ -441,8 +441,7 @@ func TestCancelledMemberFinishSettlesTheChildCompletion(t *testing.T) {
 		// facts are the finish-time ones.
 		col := observeHarness(f.h)
 		{
-			err := f.h.DeliverBackgroundCompletion(context.Background(), completionChildID, f.job.completionID, "job done")
-			testassert.NoError(t, err)
+			_ = f.h.DeliverBackgroundCompletion(context.Background(), completionChildID, f.job.completionID, BackgroundCompletion{ID: jobFixtureID, Label: "job", Content: "job done"})
 		}
 		jobFacts := 0
 		for _, fact := range col.invalidations() {
@@ -451,12 +450,8 @@ func TestCancelledMemberFinishSettlesTheChildCompletion(t *testing.T) {
 			}
 		}
 		testassert.Equal(t, jobFacts, 1)
-		signals := storedSignals(t, store, completionParentID)
-		testassert.Require(t, len(signals) == 1 && signals[0].Content == "Session "+completionChildID+": success\nchild text", "parent signals = %+v, want the child's rendered completion as the closed-path record", signals)
-		{
-			childSignals := storedSignals(t, store, completionChildID)
-			testassert.Require(t, len(childSignals) == 1 && childSignals[0].Content == "job done", "child signals = %+v, want the job's own completion record", childSignals)
-		}
+		testassert.Require(t, len(storedCompletions(t, store, completionParentID)) == 0, "parent completions = %+v, want the closing Harness to drop the child report", storedCompletions(t, store, completionParentID))
+		testassert.Require(t, len(storedCompletions(t, store, completionChildID)) == 0, "child completions = %+v, want the closing Harness to drop the job completion", storedCompletions(t, store, completionChildID))
 		assertMemberCount(t, f.parent, 0)
 		f.child.mu.Lock()
 		pending := f.child.pendingCompletion
@@ -468,18 +463,11 @@ func TestCancelledMemberFinishSettlesTheChildCompletion(t *testing.T) {
 		store := completionChildGraph(completionParentID, false, OperationSuccess, "", "child text").storage(t)
 		f := newCancelledCompletionFixture(t, store, store)
 
-		// The entry hook runs under the store lock and arms the following
-		// graph reload's register read with a distinct storage failure on the
-		// child's operationless Job-completion signal insertion. The inserting
-		// transaction reads the singular register and finishes; the settlement's
-		// reload uses ReadRegisters and fails.
+		// The register read fails directly: the closing Harness refuses the
+		// delivery without reading the child, so the armed failure reaches only
+		// the child settlement's graph reload.
 		distinct := fmt.Errorf("%w: child register reload down", ErrStorage)
-		store.entryHook = func(draft EntryDraft) error {
-			if draft.SessionID == completionChildID && draft.Kind == EntrySignal {
-				store.registersErr = distinct
-			}
-			return nil
-		}
+		store.registersErr = distinct
 
 		// The observer pauses the producer after the abandoned parent member's
 		// done closes, so Wait can be asserted while the producer is still
@@ -497,7 +485,7 @@ func TestCancelledMemberFinishSettlesTheChildCompletion(t *testing.T) {
 
 		producer := make(chan error, 1)
 		go func() {
-			producer <- f.h.DeliverBackgroundCompletion(context.Background(), completionChildID, f.job.completionID, "job done")
+			producer <- f.h.DeliverBackgroundCompletion(context.Background(), completionChildID, f.job.completionID, BackgroundCompletion{ID: jobFixtureID, Label: "job", Content: "job done"})
 		}()
 		select {
 		case <-arrived:
@@ -516,22 +504,16 @@ func TestCancelledMemberFinishSettlesTheChildCompletion(t *testing.T) {
 		close(releaseObserver)
 		select {
 		case err := <-producer:
-			testassert.NoError(t, err)
+			testassert.Require(t, errors.Is(err, context.Canceled), "delivery = %v, want the closing harness refusal", err)
 		case <-time.After(10 * time.Second):
 			t.Fatal("the producer never joined")
 		}
 
-		// One attempt, no retry and no fallback write: the child's own signal
-		// is durable, the obligation is abandoned, and the parent received
-		// nothing.
-		{
-			childSignals := storedSignals(t, store, completionChildID)
-			testassert.Require(t, len(childSignals) == 1 && childSignals[0].Content == "job done", "child signals = %+v, want the job's own completion record", childSignals)
-		}
-		{
-			parentSignals := storedSignals(t, store, completionParentID)
-			testassert.Require(t, len(parentSignals) == 0, "parent signals = %+v, want none after the abandoned settlement", parentSignals)
-		}
+		// One attempt, no retry and no fallback write: the delivery is refused
+		// before reading the child, the settlement retains the storage cause,
+		// and nothing is durable for either Session.
+		testassert.Require(t, len(storedCompletions(t, store, completionChildID)) == 0, "child completions = %+v, want none", storedCompletions(t, store, completionChildID))
+		testassert.Require(t, len(storedCompletions(t, store, completionParentID)) == 0, "parent completions = %+v, want none", storedCompletions(t, store, completionParentID))
 		f.child.mu.Lock()
 		pending := f.child.pendingCompletion
 		f.child.mu.Unlock()
@@ -838,13 +820,13 @@ func TestChildCompletionRendersThroughAGraphlessChild(t *testing.T) {
 	member, err := admitLocked(h, parent, memberSession, completionChildID)
 	testassert.NoError(t, err)
 	child.mu.Lock()
-	child.pendingCompletion = &launchInfo{completionID: member.completionID, outputLimit: 1024, report: true}
+	child.pendingCompletion = &launchInfo{completionID: member.completionID, label: "child", outputLimit: 1024, report: true}
 	child.mu.Unlock()
 
 	h.childCompletionSettled(child, "")
 	{
-		got := runtimeInputTextRaw(t, store, completionParentID)
-		testassert.Equal(t, got, "Session "+completionChildID+": success\nchild text")
+		got := deliveredCompletionText(t, store, completionParentID)
+		testassert.Equal(t, got, "child text")
 	}
 	assertMemberCount(t, parent, 0)
 }

@@ -53,6 +53,21 @@ func (e AssistantItemStatus) Valid() bool {
 	}
 }
 
+// Defines values for BackgroundCompletionItemKind.
+const (
+	BackgroundCompletionItemKindBackgroundCompletion BackgroundCompletionItemKind = "background_completion"
+)
+
+// Valid indicates whether the value is a known member of the BackgroundCompletionItemKind enum.
+func (e BackgroundCompletionItemKind) Valid() bool {
+	switch e {
+	case BackgroundCompletionItemKindBackgroundCompletion:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for BackgroundMemberKind.
 const (
 	BackgroundMemberKindJob     BackgroundMemberKind = "job"
@@ -244,13 +259,13 @@ func (e ExtensionSuccessKind) Valid() bool {
 
 // Defines values for HealthProtocolVersion.
 const (
-	N25 HealthProtocolVersion = "25"
+	N26 HealthProtocolVersion = "26"
 )
 
 // Valid indicates whether the value is a known member of the HealthProtocolVersion enum.
 func (e HealthProtocolVersion) Valid() bool {
 	switch e {
-	case N25:
+	case N26:
 		return true
 	default:
 		return false
@@ -484,13 +499,16 @@ func (e OpaquePartKind) Valid() bool {
 
 // Defines values for OperationRequestKind.
 const (
-	OperationRequestKindCompact OperationRequestKind = "compact"
-	OperationRequestKindMessage OperationRequestKind = "message"
+	OperationRequestKindBackgroundCompletion OperationRequestKind = "background_completion"
+	OperationRequestKindCompact              OperationRequestKind = "compact"
+	OperationRequestKindMessage              OperationRequestKind = "message"
 )
 
 // Valid indicates whether the value is a known member of the OperationRequestKind enum.
 func (e OperationRequestKind) Valid() bool {
 	switch e {
+	case OperationRequestKindBackgroundCompletion:
+		return true
 	case OperationRequestKindCompact:
 		return true
 	case OperationRequestKindMessage:
@@ -788,39 +806,6 @@ func (e SessionScopeKind) Valid() bool {
 	}
 }
 
-// Defines values for SignalItemKind.
-const (
-	Signal SignalItemKind = "signal"
-)
-
-// Valid indicates whether the value is a known member of the SignalItemKind enum.
-func (e SignalItemKind) Valid() bool {
-	switch e {
-	case Signal:
-		return true
-	default:
-		return false
-	}
-}
-
-// Defines values for SignalItemSubtype.
-const (
-	SignalItemSubtypeBackgroundCompletion SignalItemSubtype = "background_completion"
-	SignalItemSubtypeInterruption         SignalItemSubtype = "interruption"
-)
-
-// Valid indicates whether the value is a known member of the SignalItemSubtype enum.
-func (e SignalItemSubtype) Valid() bool {
-	switch e {
-	case SignalItemSubtypeBackgroundCompletion:
-		return true
-	case SignalItemSubtypeInterruption:
-		return true
-	default:
-		return false
-	}
-}
-
 // Defines values for SubmitRequestMode.
 const (
 	SubmitRequestModeQueued  SubmitRequestMode = "queued"
@@ -1022,6 +1007,20 @@ type AssistantItemKind string
 
 // AssistantItemStatus defines model for AssistantItem.Status.
 type AssistantItemStatus string
+
+// BackgroundCompletionItem defines model for BackgroundCompletionItem.
+type BackgroundCompletionItem struct {
+	CommittedAt time.Time                    `json:"committed_at"`
+	Content     string                       `json:"content"`
+	Id          string                       `json:"id"`
+	ItemId      string                       `json:"item_id"`
+	Kind        BackgroundCompletionItemKind `json:"kind"`
+	Label       string                       `json:"label"`
+	OperationId *string                      `json:"operation_id,omitempty"`
+}
+
+// BackgroundCompletionItemKind defines model for BackgroundCompletionItem.Kind.
+type BackgroundCompletionItemKind string
 
 // BackgroundMember defines model for BackgroundMember.
 type BackgroundMember struct {
@@ -1904,23 +1903,6 @@ type SettingsMutation struct {
 	Result                Settings              `json:"result"`
 }
 
-// SignalItem defines model for SignalItem.
-type SignalItem struct {
-	CommittedAt   time.Time         `json:"committed_at"`
-	Content       string            `json:"content"`
-	ItemId        string            `json:"item_id"`
-	Kind          SignalItemKind    `json:"kind"`
-	OperationId   *string           `json:"operation_id,omitempty"`
-	RelatedMember *BackgroundMember `json:"related_member,omitempty"`
-	Subtype       SignalItemSubtype `json:"subtype"`
-}
-
-// SignalItemKind defines model for SignalItem.Kind.
-type SignalItemKind string
-
-// SignalItemSubtype defines model for SignalItem.Subtype.
-type SignalItemSubtype string
-
 // SkippedFile defines model for SkippedFile.
 type SkippedFile struct {
 	Path   string `json:"path"`
@@ -2560,31 +2542,31 @@ func (t *ConversationItem) MergeAssistantItem(v AssistantItem) error {
 	return err
 }
 
-// AsSignalItem returns the union data inside the ConversationItem as a SignalItem
-func (t ConversationItem) AsSignalItem() (SignalItem, error) {
-	var body SignalItem
+// AsBackgroundCompletionItem returns the union data inside the ConversationItem as a BackgroundCompletionItem
+func (t ConversationItem) AsBackgroundCompletionItem() (BackgroundCompletionItem, error) {
+	var body BackgroundCompletionItem
 	err := json.Unmarshal(t.union, &body)
 	return body, err
 }
 
-// FromSignalItem overwrites any union data inside the ConversationItem as the provided SignalItem
-func (t *ConversationItem) FromSignalItem(v SignalItem) error {
+// FromBackgroundCompletionItem overwrites any union data inside the ConversationItem as the provided BackgroundCompletionItem
+func (t *ConversationItem) FromBackgroundCompletionItem(v BackgroundCompletionItem) error {
 	b, err := json.Marshal(v)
 	if err != nil {
 		return err
 	}
-	b, err = runtime.JSONMerge(b, []byte(`{"kind":"signal"}`))
+	b, err = runtime.JSONMerge(b, []byte(`{"kind":"background_completion"}`))
 	t.union = b
 	return err
 }
 
-// MergeSignalItem performs a merge with any union data inside the ConversationItem, using the provided SignalItem
-func (t *ConversationItem) MergeSignalItem(v SignalItem) error {
+// MergeBackgroundCompletionItem performs a merge with any union data inside the ConversationItem, using the provided BackgroundCompletionItem
+func (t *ConversationItem) MergeBackgroundCompletionItem(v BackgroundCompletionItem) error {
 	b, err := json.Marshal(v)
 	if err != nil {
 		return err
 	}
-	b, err = runtime.JSONMerge(b, []byte(`{"kind":"signal"}`))
+	b, err = runtime.JSONMerge(b, []byte(`{"kind":"background_completion"}`))
 	if err != nil {
 		return err
 	}
@@ -2678,14 +2660,14 @@ func (t ConversationItem) ValueByDiscriminator() (interface{}, error) {
 	switch discriminator {
 	case "assistant":
 		return t.AsAssistantItem()
+	case "background_completion":
+		return t.AsBackgroundCompletionItem()
 	case "context_checkpoint":
 		return t.AsCheckpointItem()
 	case "input":
 		return t.AsInputItem()
 	case "operation_end":
 		return t.AsOperationEndItem()
-	case "signal":
-		return t.AsSignalItem()
 	default:
 		return nil, errors.New("unknown discriminator value: " + discriminator)
 	}

@@ -51,7 +51,7 @@ func TestLaunchChildCommitPointOwnsAdmittedChild(t *testing.T) {
 					}
 				}
 			}
-			res, lerr := f.h.LaunchChildSession(launchCtx, harness.LaunchChildRequest{ParentSessionID: session.Identity.SessionID, Inputs: publicInputs("child-agent"), Content: []model.ContentPart{{Kind: model.PartText, Text: "child task"}}, OperationID: "child-op", ExtensionID: "test.extension", OutputLimit: 4096, Report: true})
+			res, lerr := f.h.LaunchChildSession(launchCtx, harness.LaunchChildRequest{ParentSessionID: session.Identity.SessionID, Inputs: publicInputs("child-agent"), Content: []model.ContentPart{{Kind: model.PartText, Text: "child task"}}, OperationID: "child-op", ExtensionID: "test.extension", Label: "child task", OutputLimit: 4096, Report: true})
 			testassert.Equal(t, lerr != nil, row.wantErr)
 			testassert.Equal(t, res.ChildSessionID != "", row.wantChild)
 			ids, err := inner.ListSessionIDs(ctx)

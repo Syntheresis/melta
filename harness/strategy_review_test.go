@@ -87,17 +87,21 @@ func (malformedStrategy) Consume(_ ConsumeInput) (PlanOutput, error) {
 // checkpoint and the frozen boundary.
 func partialCutFixture() *testGraph {
 	fixture := validTestGraph()
-	cutSignal := validSignalEntry(testOpID)
-	cutSignal.EntryID = hexID(5)
-	tailSignal := validSignalEntry(testOpID)
-	tailSignal.EntryID = hexID(6)
+	cutAssistant := validAssistantEntry(testOpID)
+	cutAssistant.EntryID = hexID(5)
+	cutAssistant.RequestID = "request-cut"
+	cutAssistant.Content = []model.ContentPart{{Kind: model.PartText, Text: "cut marker"}}
+	tailAssistant := validAssistantEntry(testOpID)
+	tailAssistant.EntryID = hexID(6)
+	tailAssistant.RequestID = "request-tail"
+	tailAssistant.Content = []model.ContentPart{{Kind: model.PartText, Text: "tail marker"}}
 	prior := validCompactionEntry(testOpID)
 	prior.EntryID = hexID(3)
 	prior.BoundaryEntryID = hexID(1)
 	fixture.entries = append(fixture.entries,
-		testEntry{env: Entry{SessionID: testSessionID, ID: hexID(5), OperationID: testOpID, Kind: EntrySignal, Sequence: 3, CommittedAt: testTime}, signal: &cutSignal},
+		testEntry{env: Entry{SessionID: testSessionID, ID: hexID(5), OperationID: testOpID, Kind: EntryAssistant, Sequence: 3, CommittedAt: testTime}, assistant: &cutAssistant},
 		testEntry{env: Entry{SessionID: testSessionID, ID: hexID(3), OperationID: testOpID, Kind: EntryCompaction, Sequence: 4, CommittedAt: testTime}, compaction: &prior},
-		testEntry{env: Entry{SessionID: testSessionID, ID: hexID(6), OperationID: testOpID, Kind: EntrySignal, Sequence: 5, CommittedAt: testTime}, signal: &tailSignal},
+		testEntry{env: Entry{SessionID: testSessionID, ID: hexID(6), OperationID: testOpID, Kind: EntryAssistant, Sequence: 5, CommittedAt: testTime}, assistant: &tailAssistant},
 	)
 	fixture.session.State.CheckpointEntryID = hexID(3)
 	return fixture

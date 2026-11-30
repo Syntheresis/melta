@@ -33,8 +33,8 @@ const items: ConversationItem[] = [
     extra: { custom: 'opaque-extra' },
   },
   {
-    item_id: 's1', kind: 'signal', committed_at: '0', subtype: 'interruption',
-    content: 'stopped by user', related_member: { kind: 'job', id: 'job1' },
+    item_id: 's1', kind: 'background_completion', committed_at: '0', id: 'job1', label: 'build',
+    content: 'stopped by user',
   },
   {
     item_id: 'c1', kind: 'context_checkpoint', committed_at: '0', operation_id: 'op-c1', strategy: 'melta.summary/v1', model: 'prov/compact',
@@ -87,8 +87,9 @@ describe('Conversation item variants', () => {
     expect(toolCalls?.[0].querySelector('.tool-name')?.textContent).toBe('read_file');
     expect(toolCalls?.[0].querySelector('.status')?.textContent).toContain('success');
     expect(toolCalls?.[1].querySelector('.status')?.textContent).toContain('error');
-    expect(target.textContent).toContain('Interrupted');
-    expect(target.textContent).toContain('job1');
+    const completion = [...target.querySelectorAll('.system-msg')].find((element) => element.textContent?.includes('stopped by user'));
+    expect(completion?.querySelector('.signal-label')?.textContent).toBe('Background completed');
+    expect(completion?.querySelector('.signal-content')?.textContent).toBe('stopped by user');
     const checkpoint = target.querySelector('.system-msg.checkpoint');
     expect(checkpoint?.textContent).toContain('earlier work summarized');
     expect(checkpoint?.textContent).toContain('prov/compact');
