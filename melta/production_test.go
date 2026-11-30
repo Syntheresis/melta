@@ -21,7 +21,6 @@ import (
 	"github.com/Syntheresis/melta/extension"
 	"github.com/Syntheresis/melta/extensions/agents"
 	"github.com/Syntheresis/melta/harness"
-	"github.com/Syntheresis/melta/internal/config"
 	"github.com/Syntheresis/melta/internal/testassert"
 	"github.com/Syntheresis/melta/model"
 	"github.com/Syntheresis/melta/protocol"
@@ -579,16 +578,31 @@ func TestProductionKeyResolution(t *testing.T) {
 		session, err := r.createSession(ctx, e.workspace("key-ws"), "worker")
 		testassert.NoError(t, err)
 
-		// A required credential that resolves empty rejects admission with
-		// the retained provider/env-name diagnostic; no Operation exists.
+		// A required credential that resolves empty is checked at use: the
+		// submit is admitted, the Operation's request fails with the retained
+		// provider/env-name diagnostic, nothing is sent, and no retry starts.
+		keySub, err := r.Subscribe(256)
+		testassert.NoError(t, err)
+		t.Cleanup(keySub.Close)
 		e.t.Setenv("PRODUCTION_TEST_KEY", "")
 		_, err = r.Reload(ctx, testCaller(r))
 		testassert.NoError(t, err)
-		err = submitExpectFailure(r, session.Identity.SessionID, "op-missing", "please write")
-		testassert.Require(t, errors.Is(err, config.ErrMissingEnvVar) && errors.Is(err, harness.ErrInvalid) && strings.Contains(err.Error(), "PRODUCTION_TEST_KEY") && strings.Contains(err.Error(), `for provider "prov"`), "missing credential submit = %v, want the retained diagnostic wrapping both identities; missing credential diagnostic = %v, want the env name and provider identity", err, err)
-		{
-			err := readOperationError(ctx, r, session.Identity.SessionID, "op-missing")
-			testassert.Require(t, errors.Is(err, harness.ErrNotFound), "rejected admission left %v, want no Operation", err)
+		submitThroughRuntime(t, r, session.Identity.SessionID, "op-missing", "please write")
+		missing := awaitOperation(t, r, session.Identity.SessionID, "op-missing", harness.OperationFailure)
+		testassert.Require(t, missing.State.Terminal != nil && strings.Contains(missing.State.Terminal.Detail, "PRODUCTION_TEST_KEY") && strings.Contains(missing.State.Terminal.Detail, `for provider "prov"`), "missing-credential failure = %+v, want the env name and provider identity", missing.State.Terminal)
+		testassert.Require(t, e.server.requests() == 0, "model requests = %d, want none for the missing credential", e.server.requests())
+		for {
+			event, ok := nextEvent(t, keySub)
+			testassert.Require(t, ok, "the subscription closed before the failed Operation's scope closure")
+			testassert.Require(t, eventKind(t, event) != "response_restarted", "the missing-credential failure published a restart: %s", eventJSON(t, event))
+			if eventKind(t, event) != "scope_closed" {
+				continue
+			}
+			body, err := event.AsScopeEvent()
+			testassert.NoError(t, err)
+			if body.Scope.OperationId == "op-missing" {
+				break
+			}
 		}
 
 		// Setting the variable lets the next admission succeed; unsetting it
@@ -653,9 +667,11 @@ func TestProductionAdmissionRacingParkedManagedWriteUsesPublishedPair(t *testing
 		probe.awaitWriteStarted(t)
 
 		// The admission does not wait for the parked writer: it runs on the
-		// previous pair, whose managed-empty key fails credential resolution.
-		previousErr := submitExpectFailure(r, session.Identity.SessionID, "op-race-previous", "please write")
-		testassert.Require(t, errors.Is(previousErr, config.ErrMissingEnvVar), "admission during the parked write = %v, want the previous pair's missing-credential diagnostic", previousErr)
+		// previous pair, whose managed-empty key fails the first request.
+		submitThroughRuntime(t, r, session.Identity.SessionID, "op-race-previous", "please write")
+		previous := awaitOperation(t, r, session.Identity.SessionID, "op-race-previous", harness.OperationFailure)
+		testassert.Require(t, previous.State.Terminal != nil && strings.Contains(previous.State.Terminal.Detail, "PRODUCTION_TEST_KEY") && strings.Contains(previous.State.Terminal.Detail, `for provider "prov"`), "admission during the parked write = %+v, want the previous pair's missing-credential failure", previous.State.Terminal)
+		awaitSessionNotBusy(t, r, session.Identity.SessionID)
 
 		release()
 		connect := <-connectDone

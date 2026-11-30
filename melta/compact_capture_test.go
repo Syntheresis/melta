@@ -3,6 +3,7 @@ package melta
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"math"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"github.com/Syntheresis/melta/extension"
 	"github.com/Syntheresis/melta/harness"
 	"github.com/Syntheresis/melta/internal/catalog"
+	"github.com/Syntheresis/melta/internal/config"
 	"github.com/Syntheresis/melta/internal/testassert"
 	"github.com/Syntheresis/melta/model"
 )
@@ -162,17 +164,21 @@ func concretePrepareTest(ctx context.Context, prep *preparation, req harness.Pre
 // TestConcretePrepareCompactCapture pins every capture field the compaction
 // configuration must carry from one revision: the conversation window, the
 // output reserve with the 131072 fallback, the compact selection from the
-// top-level compaction section with the conversation-model fallback, the
-// unchanged builtin prompt, and the captured pricing of the final effective
-// conversation and compact models — the conversation model's own rates
-// exactly when the fallback kept that model and its transport, and the
-// fallback candidate's rates never reaching a capture it did not select.
+// top-level compaction section with the conversation-model fallback when it
+// does not resolve or its transport cannot be built (a missing key keeps the
+// configured model), the unchanged builtin prompt, and the captured pricing of
+// the final effective conversation and compact models — the conversation
+// model's own rates exactly when the fallback kept that model and its
+// transport, and the fallback candidate's rates never reaching a capture it
+// did not select.
 func TestConcretePrepareCompactCapture(t *testing.T) {
 	conversationRef := model.ModelRef{Provider: "prov", Model: "m"}
 	m2Ref := model.ModelRef{Provider: "prov", Model: "m2"}
+	p2Ref := model.ModelRef{Provider: "p2", Model: "m3"}
 	fpr := func(v float64) *float64 { return &v }
 	mPricing := &harness.ModelPricing{Input: fpr(1.5), Output: fpr(3), CacheRead: fpr(0.5)}
 	m2Pricing := &harness.ModelPricing{Input: fpr(0.5), Output: fpr(1), CacheRead: fpr(0.125)}
+	p2Pricing := &harness.ModelPricing{Input: fpr(7)}
 
 	cases := []struct {
 		name               string
@@ -227,17 +233,17 @@ func TestConcretePrepareCompactCapture(t *testing.T) {
 			wantCompactPricing: mPricing,
 		},
 		{
-			name:               "compact key that does not resolve falls back",
+			name:               "compact key that does not resolve keeps the compact model",
 			agentsDoc:          compactAgentsDocument,
 			compaction:         `{"model":"p2/m3"}`,
 			agent:              "solo",
 			wantModel:          conversationRef,
 			wantWindow:         4096,
 			wantReserve:        131072,
-			wantCompactRef:     conversationRef,
+			wantCompactRef:     p2Ref,
 			wantCompactPrompt:  retainedSummarizerPrompt,
 			wantPricing:        mPricing,
-			wantCompactPricing: mPricing,
+			wantCompactPricing: p2Pricing,
 		},
 		{
 			// catalog.Lookup rejects the zero-window model, so the
@@ -343,18 +349,21 @@ func newCompactRecordingServer(t *testing.T) *compactRecordingServer {
 
 // TestConcreteOpenerCompactModel proves the invocation factory's maintenance
 // Model callback reaches the compact model's transport — its catalog model and
-// resolved credential — and that when the effective compact model is the
-// conversation model the closure is built identically over the same transport.
+// resolved credential — that when the effective compact model is the
+// conversation model the closure is built identically over the same transport,
+// and that a missing compact credential keeps the compact model and fails its
+// summary request without sending.
 func TestConcreteOpenerCompactModel(t *testing.T) {
 	conversationRef := model.ModelRef{Provider: "prov", Model: "m"}
 	cases := []struct {
 		name          string
 		compaction    string
 		wantCompactOn string
+		missingKey    bool
 	}{
-		{"compact model override", `{"model":"prov/m2"}`, "m2"},
-		{"conversation model default", `{}`, "m"},
-		{"missing compact credential falls back", `{"model":"p2/m3"}`, "m"},
+		{"compact model override", `{"model":"prov/m2"}`, "m2", false},
+		{"conversation model default", `{}`, "m", false},
+		{"missing compact credential keeps the compact model", `{"model":"p2/m3"}`, "m3", true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -379,20 +388,30 @@ func TestConcreteOpenerCompactModel(t *testing.T) {
 				Model:   capture.Compact.Model,
 			})
 			testassert.Require(t, inv.Model != nil, "opened maintenance invocation carries no Model callback")
-			wantDefault := `"conversation"`
-			if tc.wantCompactOn == "m2" {
-				wantDefault = `"maintenance"`
+			if tc.missingKey {
+				testassert.Require(t, capture.Compact.Model.String() == "p2/m3", "compact capture model = %s, want the configured compact model", capture.Compact.Model)
+			} else {
+				wantDefault := `"conversation"`
+				if tc.wantCompactOn == "m2" {
+					wantDefault = `"maintenance"`
+				}
+				testassert.Equal(t, string(inv.ModelParameters["bound_default"]), wantDefault)
 			}
-			testassert.Equal(t, string(inv.ModelParameters["bound_default"]), wantDefault)
 			req, err := model.NewRequest(model.Request{Messages: []model.Message{{
 				Role:    "user",
 				Content: []model.ContentPart{{Kind: model.PartText, Text: "summarize"}},
 			}}})
 			testassert.NoError(t, err)
-			stream, err := inv.Model(context.Background(), req, nil)
-			testassert.NoError(t, err)
-			stream.Close()
-			testassert.Require(t, len(server.models) == 1 && server.models[0] == tc.wantCompactOn && len(server.auths) == 1 && server.auths[0] == "Bearer compact-secret", "maintenance Model wire models = %v, want exactly one request on %q; maintenance Model authorization = %v, want the compact transport's resolved credential", server.models, tc.wantCompactOn, server.auths)
+			if tc.missingKey {
+				maintenanceStream, err := inv.Model(context.Background(), req, nil)
+				testassert.Require(t, maintenanceStream == nil && errors.Is(err, config.ErrMissingEnvVar) && strings.Contains(err.Error(), "PREP_COMPACT_ABSENT_KEY") && strings.Contains(err.Error(), `for provider "p2"`), "maintenance Model = (%v, %v), want the missing compact credential", maintenanceStream, err)
+				testassert.Require(t, len(server.models) == 0, "maintenance Model wire models = %v, want no request", server.models)
+			} else {
+				stream, err := inv.Model(context.Background(), req, nil)
+				testassert.NoError(t, err)
+				stream.Close()
+				testassert.Require(t, len(server.models) == 1 && server.models[0] == tc.wantCompactOn && len(server.auths) == 1 && server.auths[0] == "Bearer compact-secret", "maintenance Model wire models = %v, want exactly one request on %q; maintenance Model authorization = %v, want the compact transport's resolved credential", server.models, tc.wantCompactOn, server.auths)
+			}
 
 			// The conversation invocation's callback rides its own transport;
 			// when the compact model is the conversation model the two closures
@@ -404,11 +423,17 @@ func TestConcreteOpenerCompactModel(t *testing.T) {
 				Model:   capture.Model,
 			})
 			testassert.Equal(t, string(conv.ModelParameters["bound_default"]), `"conversation"`)
-			stream, err = conv.Model(context.Background(), req, nil)
+			stream, err := conv.Model(context.Background(), req, nil)
 			testassert.NoError(t, err)
 			stream.Close()
-			testassert.Require(t, len(server.models) == 2 && server.models[1] == "m", "conversation Model wire models = %v, want the conversation model second", server.models)
-			testassert.Require(t, capture.Compact.Model != conversationRef || server.auths[1] == server.auths[0], "conversation authorization = %q differs from the compact one %q on the shared-model case", server.auths[1], server.auths[0])
+			wantRequests := 1
+			if !tc.missingKey {
+				wantRequests = 2
+			}
+			testassert.Require(t, len(server.models) == wantRequests && server.models[wantRequests-1] == "m", "conversation Model wire models = %v, want the conversation model last", server.models)
+			if capture.Compact.Model == conversationRef {
+				testassert.Require(t, server.auths[1] == server.auths[0], "conversation authorization = %q differs from the compact one %q on the shared-model case", server.auths[1], server.auths[0])
+			}
 		})
 	}
 }

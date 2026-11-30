@@ -192,14 +192,15 @@ func TestBaselineModelBinding(t *testing.T) {
 		name, chosen, baseline, want string
 		requiresWindow, cancel       bool
 		wantErr                      bool
+		wantKeyErr                   bool
 	}{
-		{"selected", "prov/m", "prov/m2", "prov/m", true, false, false},
-		{"missing", "prov/missing", "prov/m2", "prov/m2", true, false, false},
-		{"credential", "p2/m3", "prov/m2", "prov/m2", true, false, false},
-		{"window required", "prov/mzero", "prov/m2", "prov/m2", true, false, false},
-		{"window not required", "prov/mzero", "prov/m2", "prov/mzero", false, false, false},
-		{"neither", "prov/missing", "p2/m3", "", true, false, true},
-		{"cancelled", "prov/missing", "prov/m2", "", true, true, true},
+		{"selected", "prov/m", "prov/m2", "prov/m", true, false, false, false},
+		{"missing", "prov/missing", "prov/m2", "prov/m2", true, false, false, false},
+		{"credential", "p2/m3", "prov/m2", "p2/m3", true, false, false, true},
+		{"window required", "prov/mzero", "prov/m2", "prov/m2", true, false, false, false},
+		{"window not required", "prov/mzero", "prov/m2", "prov/mzero", false, false, false, false},
+		{"neither", "prov/missing", "p2/m3", "p2/m3", true, false, false, true},
+		{"cancelled", "prov/missing", "prov/m2", "", true, true, true, false},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			t.Setenv("PREP_COMPACT_ABSENT_KEY", "")
@@ -225,11 +226,17 @@ func TestBaselineModelBinding(t *testing.T) {
 			if row.cancel && !errors.Is(err, context.Canceled) {
 				t.Fatalf("cancellation: %v", err)
 			}
-			if row.name == "neither" && (!errors.Is(err, config.ErrMissingEnvVar) || strings.Contains(err.Error(), "prov/missing")) {
-				t.Fatalf("final refusal reason: %v", err)
-			}
-			if !row.wantErr && (entry == nil || transport.transport == nil || sel.candidate.Model.String() != row.want) {
-				t.Fatalf("binding: %v %v %s", entry, transport, sel.candidate.Model.String())
+			if !row.wantErr {
+				if row.wantKeyErr {
+					if !errors.Is(transport.keyErr, config.ErrMissingEnvVar) {
+						t.Fatalf("missing-key reason: %v", transport.keyErr)
+					}
+				} else if transport.keyErr != nil {
+					t.Fatalf("unexpected key error: %v", transport.keyErr)
+				}
+				if entry == nil || transport.transport == nil || sel.candidate.Model.String() != row.want {
+					t.Fatalf("binding: %v %v %s", entry, transport, sel.candidate.Model.String())
+				}
 			}
 		})
 	}
