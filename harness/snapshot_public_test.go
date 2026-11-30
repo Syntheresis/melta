@@ -1472,6 +1472,7 @@ func TestPublicSnapshotOwnershipMatrix(t *testing.T) {
 			testassert.NoError(t, err)
 		}
 		awaitTerminal(t, h, session, completionID)
+		awaitQuiet(t, h, session) // the completion's run retires before the archive's quiescence check
 		f.cancel()
 
 		// Archive stamps the Session's archived time.
