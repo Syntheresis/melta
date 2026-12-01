@@ -90,6 +90,7 @@ func compactPrepWith(t *testing.T, agentsDoc, configDoc, endpoint string) (confi
 	t.Helper()
 	sh := newServiceHarness(t)
 	t.Setenv("PREP_COMPACT_KEY", "compact-secret")
+	t.Setenv("PREP_COMPACT_ABSENT_KEY", "")
 	writeServiceFile(t, sh.configPath, configDoc)
 	writeAgentDefinitions(t, sh.configPath, agentsDoc)
 	enableFixturePlugin(t, sh.configPath, "compacttools")
