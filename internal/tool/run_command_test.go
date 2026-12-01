@@ -3,8 +3,11 @@ package tool
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -32,6 +35,71 @@ func TestCommandResultTextRepairsInvalidUTF8(t *testing.T) {
 	text := command.Wait(context.Background(), 2).Text()
 	testassert.Require(t, utf8.ValidString(text), "result text is not valid UTF-8")
 	testassert.Require(t, text == strings.Repeat("\uFFFD", 16), "result text = %q, want one U+FFFD per invalid byte", text)
+}
+
+// TestWaitKillsTermIgnoringGroupAfterLeaderReaped proves the group gets
+// SIGKILL even when the shell leader is reaped on SIGTERM before the grace
+// ends: a TERM-ignoring member not holding the capture pipes must not survive
+// the cancellation.
+func TestWaitKillsTermIgnoringGroupAfterLeaderReaped(t *testing.T) {
+	dir := t.TempDir()
+	capture := testCapture(filepath.Join(dir, ".melta"), 0, 0)
+	defer capture.Close()
+	ready := filepath.Join(dir, "ready")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	command, err := StartCommand(ctx, fmt.Sprintf(`(exec sh -c 'trap "" TERM; echo $$ > "$1"; exec sleep 30' sh %s) >/dev/null 2>&1 & wait`, strconv.Quote(ready)), dir, os.Environ(), capture)
+	testassert.NoError(t, err)
+	deadline := time.Now().Add(5 * time.Second)
+	var pid int
+	for {
+		data, err := os.ReadFile(ready)
+		if err == nil {
+			if parsed, parseErr := strconv.Atoi(strings.TrimSpace(string(data))); parseErr == nil && parsed > 0 {
+				pid = parsed
+				break
+			}
+		}
+		testassert.Require(t, time.Now().Before(deadline), "the ready file never carried a PID")
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	cancel()
+	result := command.Wait(ctx, 0)
+	testassert.Require(t, result.Ending == Cancelled, "ending = %v, want Cancelled", result.Ending)
+
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		state, gone, err := procMemberState(pid)
+		testassert.Require(t, err == nil, "read /proc/%d/stat: %v", pid, err)
+		if gone || state == 'Z' {
+			break
+		}
+		testassert.Require(t, time.Now().Before(deadline), "member state = %c, want gone or Z", state)
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// procMemberState reads one process's /proc state; gone reports an absent
+// stat file.
+func procMemberState(pid int) (state byte, gone bool, err error) {
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, true, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	close := strings.LastIndexByte(string(data), ')')
+	if close < 0 {
+		return 0, false, fmt.Errorf("malformed stat for pid %d", pid)
+	}
+	rest := strings.TrimSpace(string(data)[close+1:])
+	if rest == "" {
+		return 0, false, fmt.Errorf("malformed stat for pid %d", pid)
+	}
+	return rest[0], false, nil
 }
 
 // TestStartCommandTimeoutSendsTERMBeforeKILL pins the timeout termination
