@@ -2,155 +2,230 @@ package tool
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"math"
 	"os/exec"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Syntheresis/melta/internal/cmdoutput"
+	"golang.org/x/sys/unix"
 )
 
-// waitCommand is the one cmd.Wait seam for foreground commands: the
-// Wait-returned point of every foreground run routes through it, so tests
-// drive completed-versus-late classification deterministically. It is
-// nil-free in production and simply delegates to cmd.Wait.
-var waitCommand = func(cmd *exec.Cmd) error { return cmd.Wait() }
+// Ending is why a command stopped.
+type Ending int
 
-// RunForegroundCommand is the one foreground execution body the target
-// tools plugin composes. It runs command
-// through "sh -c" with the given environment in dir (empty means the
-// current directory), captures combined output into the caller-supplied
-// capture, and converges the process group with
-// SIGTERM/500ms/SIGKILL. timeoutSec at most zero disables the timeout;
-// a positive value is converted to a duration only within bounds. It closes
-// the capture on every return and formats it once the command has run; the
-// caller may still read the capture's preview after Close.
-//
-// Classification follows the cause, never which wait channel fired: a
-// Wait-returned command keeps its real result, a timeout exists only when a
-// timeout was configured and its own timer fired, and a parent-context
-// deadline or cancellation is always cancellation.
-func RunForegroundCommand(ctx context.Context, command, dir string, timeoutSec int, capture *cmdoutput.Capture, env []string) (string, error) {
-	defer capture.Close()
-	parent := ctx
-	if timeoutSec > 0 {
-		if int64(timeoutSec) > int64(math.MaxInt64/time.Second) {
-			return "", fmt.Errorf("run_command: timeout %d overflows the seconds-to-duration conversion", timeoutSec)
+const (
+	RanToEnd Ending = iota
+	TimedOut
+	Cancelled
+	Killed
+)
+
+// CommandResult is one command's terminal outcome: the ending and what its
+// exact text needs. Text renders that text and formats the capture only when
+// the ending uses its output.
+type CommandResult struct {
+	Ending Ending
+	// Err is the wait failure that carried no exit status; its text is the
+	// result text in both modes, and the foreground reports it as an error.
+	Err error
+
+	capture    *cmdoutput.Capture
+	exitCode   int
+	signal     syscall.Signal
+	timeoutSec int
+}
+
+// Text renders the exact result text, formatting the capture when the ending
+// uses its output.
+func (r CommandResult) Text() string {
+	var text string
+	if r.Err != nil {
+		text = r.Err.Error()
+	} else {
+		output := ""
+		if r.capture != nil {
+			output = r.capture.Format()
 		}
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(parent, time.Duration(timeoutSec)*time.Second)
-		defer cancel()
+		switch r.Ending {
+		case TimedOut:
+			text = fmt.Sprintf("The command timed out after %d seconds, before it finished.%s", r.timeoutSec, outputSuffix(output))
+		case Cancelled:
+			text = cancelledText(output)
+		case Killed:
+			text = killedText(r.signal, output)
+		default:
+			text = ranToEndText(output, r.exitCode)
+		}
 	}
+	if !utf8.ValidString(text) {
+		text = string([]rune(text))
+	}
+	return text
+}
 
+// CancelledResult is the result of a start prevented by cancellation: the
+// cancelled text with no output.
+func CancelledResult() CommandResult {
+	return CommandResult{Ending: Cancelled}
+}
+
+// Command is one started command. Its caller closes the capture after Wait or
+// a failed start; Wait itself closes nothing.
+type Command struct {
+	cmd     *exec.Cmd
+	capture *cmdoutput.Capture
+	done    chan struct{}
+	waitErr error
+}
+
+// StartCommand starts command through "sh -c" with the given environment in
+// dir (empty means the current directory), in its own process group, with its
+// output written to capture. It returns ctx's error without spawning when ctx
+// is already done.
+func StartCommand(ctx context.Context, command, dir string, env []string, capture *cmdoutput.Capture) (*Command, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	cmd := exec.Command("sh", "-c", command)
 	cmd.Env = env
 	if dir != "" {
 		cmd.Dir = dir
 	}
 	cmd.SysProcAttr = childProcAttr()
-
 	cmd.Stdout = capture.Stdout()
 	cmd.Stderr = capture.Stderr()
-
-	err := cmd.Start()
-	if err != nil {
-		return "", fmt.Errorf("run_command: start: %w", err)
+	if err := cmd.Start(); err != nil {
+		return nil, err
 	}
-
-	done := make(chan error, 1)
-	waitDone := make(chan struct{})
+	c := &Command{cmd: cmd, capture: capture, done: make(chan struct{})}
 	go func() {
-		done <- waitCommand(cmd)
-		close(waitDone)
+		c.waitErr = cmd.Wait()
+		close(c.done)
 	}()
-
-	var waitErr error
-	select {
-	case waitErr = <-done:
-	case <-ctx.Done():
-		// A Wait that already returned has the final word, whatever raced:
-		// drain it non-blocking first — its real result settles through the
-		// shared Wait-returned path below, exactly as the done branch
-		// settles it, descendants included.
-		select {
-		case waitErr = <-done:
-		default:
-			// SIGTERM, wait 500ms, then SIGKILL. The delivery itself
-			// classifies, never the exit status and never which wait
-			// channel fired: a failed SIGTERM (ESRCH) proves the process
-			// group was already gone — the command finished before our kill
-			// could act, and its real result settles through the shared
-			// Wait-returned path below. A delivered SIGTERM terminated the
-			// run, so the parent cause classifies it — the parent's deadline
-			// or cancellation is always cancellation, and only this run's
-			// own configured timeout is a timeout — whatever exit status the
-			// trap or kill then produced.
-			delivered := terminateProcess(cmd, waitDone)
-			waitErr = <-done
-			if delivered {
-				body := capture.Format()
-				if parent.Err() != nil {
-					output := "command cancelled"
-					if body != "" {
-						output += "\n" + body
-					}
-					return body, &ExitError{
-						Output:    output,
-						ExitCode:  -1,
-						Cancelled: true,
-					}
-				}
-				return body, &ExitError{
-					Output:   fmt.Sprintf("Error: Exit code -1 (timeout)\n%s", body),
-					ExitCode: -1,
-				}
-			}
-			// An already-finished command keeps its real result: the shared
-			// settlement below applies the Wait outcome unchanged.
-		}
-	}
-
-	// The Wait-returned point: a completed command keeps its real result —
-	// a deadline or cancellation observed after this point never rewrites it.
-	output := capture.Format()
-
-	if waitErr != nil {
-		if exitErr, ok := waitErr.(*exec.ExitError); ok {
-			code := exitErr.ExitCode()
-			return output, &ExitError{
-				Output:   fmt.Sprintf("Error: Exit code %d\n%s", code, output),
-				ExitCode: code,
-			}
-		}
-		return output, fmt.Errorf("run_command: %w", waitErr)
-	}
-
-	if output == "" {
-		return "(No output)", nil
-	}
-	return output, nil
+	return c, nil
 }
 
-// terminateProcess terminates the command's process group: SIGTERM, a
-// 500ms grace period, then SIGKILL. It reports whether the SIGTERM was
-// delivered — a failed delivery (ESRCH) proves the process group was
-// already gone, so the command finished before the kill could act.
-func terminateProcess(cmd *exec.Cmd, done <-chan struct{}) bool {
+// PID returns the leader's OS process ID, which is also the group ID.
+func (c *Command) PID() int {
+	if c.cmd.Process == nil {
+		return 0
+	}
+	return c.cmd.Process.Pid
+}
+
+// Wait waits for the command. When ctx ends or the command's own timeout fires
+// first, the group gets SIGTERM, then SIGKILL after 500 ms; the ending is
+// Cancelled when ctx ended, which wins over the timeout, and TimedOut
+// otherwise. A Wait that had already returned keeps the real outcome, as does
+// a SIGTERM that fails because the group is already gone.
+func (c *Command) Wait(ctx context.Context, timeoutSec int) CommandResult {
+	parent := ctx
+	if timeoutSec > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(parent, time.Duration(timeoutSec)*time.Second)
+		defer cancel()
+	}
+
+	select {
+	case <-c.done:
+	case <-ctx.Done():
+		select {
+		case <-c.done:
+		default:
+			if terminateCommand(c.cmd, c.done) {
+				<-c.done
+				if parent.Err() != nil {
+					return CommandResult{Ending: Cancelled, capture: c.capture}
+				}
+				return CommandResult{Ending: TimedOut, capture: c.capture, timeoutSec: timeoutSec}
+			}
+			// The SIGTERM failed because the group was already gone; the real
+			// wait outcome settles below.
+			<-c.done
+		}
+	}
+	result := settleWait(c.waitErr)
+	result.capture = c.capture
+	return result
+}
+
+// settleWait classifies a Wait-returned command by the leader's own status.
+func settleWait(waitErr error) CommandResult {
+	if waitErr == nil {
+		return CommandResult{Ending: RanToEnd}
+	}
+	var exitErr *exec.ExitError
+	if errors.As(waitErr, &exitErr) {
+		if status, ok := exitErr.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+			return CommandResult{Ending: Killed, signal: status.Signal()}
+		}
+		return CommandResult{Ending: RanToEnd, exitCode: exitErr.ExitCode()}
+	}
+	return CommandResult{Ending: RanToEnd, Err: waitErr}
+}
+
+// StartFailureText renders one failure that prevented the process from
+// starting.
+func StartFailureText(err error) string {
+	return "The command could not be started: " + strings.TrimRight(err.Error(), ".") + "."
+}
+
+// SignalName returns the signal's name, or its decimal number when it has
+// none.
+func SignalName(signal syscall.Signal) string {
+	if name := unix.SignalName(signal); name != "" {
+		return name
+	}
+	return strconv.Itoa(int(signal))
+}
+
+func ranToEndText(output string, code int) string {
+	if code == 0 {
+		return output
+	}
+	line := fmt.Sprintf("Exit code: %d", code)
+	if output == "" {
+		return line
+	}
+	if strings.HasSuffix(output, "\n") {
+		return output + line
+	}
+	return output + "\n" + line
+}
+
+func cancelledText(output string) string {
+	return "The command was cancelled before it finished." + outputSuffix(output)
+}
+
+func killedText(signal syscall.Signal, output string) string {
+	return "The command was killed by signal " + SignalName(signal) + " before it finished." + outputSuffix(output)
+}
+
+func outputSuffix(output string) string {
+	if output == "" {
+		return " It produced no output."
+	}
+	return " Its output up to that point:\n" + output
+}
+
+// terminateCommand terminates the command's process group: SIGTERM, a 500 ms
+// grace period, then SIGKILL. It reports whether the SIGTERM was delivered — a
+// failed delivery (ESRCH) proves the process group was already gone.
+func terminateCommand(cmd *exec.Cmd, done <-chan struct{}) bool {
 	if cmd.Process == nil {
 		return false
 	}
-	// Send SIGTERM to process group.
 	if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM); err != nil {
 		return false
 	}
-
-	// Wait 500ms grace period.
 	select {
 	case <-done:
-		return true
 	case <-time.After(500 * time.Millisecond):
-		// SIGKILL if still running.
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	}
 	return true

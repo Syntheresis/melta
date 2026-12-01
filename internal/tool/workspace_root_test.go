@@ -55,7 +55,10 @@ func TestRunCommandUsesWorkspaceRoot(t *testing.T) {
 	other := t.TempDir()
 	t.Chdir(other)
 
-	out, err := RunForegroundCommand(context.Background(), "pwd", root, 2, testCapture(t.TempDir(), 15360, 5000), os.Environ())
+	capture := testCapture(t.TempDir(), 15360, 5000)
+	defer capture.Close()
+	command, err := StartCommand(context.Background(), "pwd", root, os.Environ(), capture)
 	testassert.NoError(t, err)
-	testassert.Require(t, strings.TrimSpace(out) == root, "pwd = %q, want workspace root %q", out, root)
+	result := command.Wait(context.Background(), 2)
+	testassert.Require(t, result.Err == nil && result.Ending == RanToEnd && strings.TrimSpace(result.Text()) == root, "pwd = %q, want workspace root %q", result.Text(), root)
 }

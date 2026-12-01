@@ -29,7 +29,7 @@ func composedMutationSettings() protocol.Settings {
 	return protocol.Settings{
 		Sessions:   protocol.SessionsSettings{AutoArchive: true, ArchiveAfterDays: 14, DeleteAfterArchiveDays: 3},
 		Tools:      json.RawMessage(`{"command_timeout":90,"max_output_bytes":4096,"read_line_max_chars":4000,"read_max_lines":200}`),
-		Jobs:       json.RawMessage(`{"max_background_processes":5,"max_output_bytes":8192,"read_line_max_chars":4000}`),
+		Jobs:       json.RawMessage(`{"max_background_processes":5}`),
 		Compaction: json.RawMessage(`{}`),
 		Extensions: protocol.ExtensionsSettings{},
 	}

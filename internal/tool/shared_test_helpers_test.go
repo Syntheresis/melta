@@ -6,7 +6,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/Syntheresis/melta/internal/snapshot"
@@ -259,12 +258,11 @@ func assertSnapshotIdentityAbsent(t *testing.T, records []snapshotIdentityRecord
 // intends to produce, shared by the lifecycle truncate/full-write/sync rows
 // and the short/foreign-write identity rows.
 type producerMutationCase struct {
-	name        string
-	existing    bool
-	seed        string
-	intended    string
-	partialLine string
-	run         func(t *testing.T, root, path string, store testCodeGroupStore) error
+	name     string
+	existing bool
+	seed     string
+	intended string
+	run      func(t *testing.T, root, path string, store testCodeGroupStore) error
 }
 
 func producerMutationCases() []producerMutationCase {
@@ -329,11 +327,6 @@ func runProducerMutationCase(t *testing.T, tc producerMutationCase, step mutatio
 		complete, foreign, written = true, true, string(foreignMutationBytes)
 	default:
 		t.Fatalf("unknown mutation failure step %q", step)
-	}
-	if tc.partialLine != "" {
-		var exitErr *ExitError
-		testassert.Require(t, errors.As(err, &exitErr), "patch error = %v, want partial summary", err)
-		testassert.Require(t, strings.Contains(exitErr.Output, tc.partialLine) == complete, "%s summary = %q, completed = %t", step, exitErr.Output, complete)
 	}
 	meta := soleSnapshotMeta(t, store)
 	assertSnapshotEntryCount(t, groupDir, 1)

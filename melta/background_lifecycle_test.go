@@ -175,19 +175,10 @@ func (s *lifecycleStopper) addDelivery(sessionID, completionID, content string) 
 // what they drive.
 func (s *lifecycleStopper) Reserve() (string, error) { return "stubjob1", nil }
 func (s *lifecycleStopper) Abort(string)             {}
-func (s *lifecycleStopper) Start(jobs.StartRequest) error {
-	return errors.New("lifecycle jobs service starts no process")
+func (s *lifecycleStopper) Start(context.Context, jobs.StartRequest) (int, error) {
+	return 0, errors.New("lifecycle jobs service starts no process")
 }
-func (s *lifecycleStopper) Read(string, string) (string, error) {
-	return "", errors.New("lifecycle jobs service reads nothing")
-}
-func (s *lifecycleStopper) Preview(string, string) string { return "" }
-func (s *lifecycleStopper) Kill(string, string) error {
-	return errors.New("lifecycle jobs service kills nothing")
-}
-func (s *lifecycleStopper) List(string) string   { return "" }
-func (s *lifecycleStopper) Live(string) []string { return nil }
-func (s *lifecycleStopper) Close() error         { return nil }
+func (s *lifecycleStopper) Close() error { return nil }
 
 func (s *lifecycleStopper) StopJob(sessionID, jobID string) {
 	s.mu.Lock()

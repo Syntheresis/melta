@@ -118,7 +118,7 @@ func TestIntegerArgumentsRejectInvalidValues(t *testing.T) {
 	}
 }
 
-func TestWriteEditAndProcessArgs(t *testing.T) {
+func TestWriteEditArgs(t *testing.T) {
 	path, content, err := WriteArgs(map[string]any{"path": "a", "content": ""})
 	testassert.Require(t, err == nil && path == "a" && content == "", "write args = %q %q %v", path, content, err)
 	_, _, err = WriteArgs(map[string]any{"path": ""})
@@ -127,20 +127,6 @@ func TestWriteEditAndProcessArgs(t *testing.T) {
 	testassert.Require(t, err == nil && path == "a" && oldString == "x" && newString == "" && !replaceAll, "edit args = %q %q %q %v %v", path, oldString, newString, replaceAll, err)
 	_, _, _, _, err = EditArgs(map[string]any{"path": ""})
 	testassert.Require(t, err != nil, "empty edit path accepted")
-	for _, action := range []string{"read", "kill", "list"} {
-		gotAction, id, err := ProcessArgs(map[string]any{"action": action, "id": "deadbeef"})
-		testassert.Require(t, err == nil && gotAction == action && id == "deadbeef", "process args = %q %q %v", gotAction, id, err)
-	}
-	for _, args := range []map[string]any{
-		{"action": "other"}, {"action": "read"}, {"action": "kill"},
-	} {
-		_, _, err := ProcessArgs(args)
-		testassert.Require(t, err != nil, "accepted process args = %+v", args)
-	}
-	for _, id := range []string{"DEADBEEF", "abcdefg0", "abc"} {
-		gotAction, gotID, err := ProcessArgs(map[string]any{"action": "read", "id": id})
-		testassert.Require(t, err == nil && gotAction == "read" && gotID == id, "process id %q was refused before the lookup: %q %q %v", id, gotAction, gotID, err)
-	}
 }
 
 func TestReadFileClampsHugeWindowsToRemainingLines(t *testing.T) {

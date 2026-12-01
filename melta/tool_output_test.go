@@ -20,7 +20,7 @@ func TestToolOutputLiveRead(t *testing.T) {
 	defer closeProjectionRuntime(r)
 	e.server.setScript(func(_ context.Context, body string) []string {
 		switch {
-		case lastMessageRole(body) == "tool" || strings.Contains(body, "Background process "):
+		case lastMessageRole(body) == "tool" || strings.Contains(lastUserText(body), "<background-completion"):
 			return textTurnEvents("done")
 		case strings.Contains(body, "job"):
 			return toolCallTurnEvents("call-job", "run_command", `{"command":"printf a; sleep 1; printf b; sleep 1","background":true}`)
@@ -104,11 +104,14 @@ func TestToolOutputLiveRead(t *testing.T) {
 	for {
 		page, err := r.GetHistory(ctx, caller, sessionID, nil)
 		testassert.Require(t, err == nil && time.Now().Before(deadline), "the job's completion was never delivered (%v)", err)
-		if hasBackgroundCompletion(t, page.Items, "Background process ") {
+		if hasBackgroundCompletion(t, page.Items, "ab") {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+	page, err := r.GetHistory(ctx, caller, sessionID, nil)
+	testassert.NoError(t, err)
+	testassert.Require(t, backgroundStartCount(t, page.Items) == 1, "background starts = %d, want exactly one", backgroundStartCount(t, page.Items))
 	for {
 		_, err := r.GetSessionToolOutput(ctx, caller, sessionID, "op-job", "call-job")
 		if errors.Is(err, harness.ErrNotFound) {

@@ -155,7 +155,7 @@ func awaitBackgroundCompletionBody(t *testing.T, server *productionModelServer) 
 	for {
 		for i := 0; i < server.requests(); i++ {
 			body := server.bodyAt(i)
-			if strings.Contains(body, "Background process") && strings.Contains(body, "finished:") {
+			if strings.Contains(body, "background-completion") && strings.Contains(body, "shell=|old=") {
 				return body
 			}
 		}

@@ -111,19 +111,3 @@ func RunCommandArgs(args map[string]any, defaultTimeout int) (command string, ti
 	}
 	return
 }
-
-func ProcessArgs(args map[string]any) (action, id string, err error) {
-	action, _ = args["action"].(string)
-	id, _ = args["id"].(string)
-	switch action {
-	case "list":
-	case "read", "kill":
-		if id == "" {
-			err = fmt.Errorf("process: id is required for %s", action)
-			return
-		}
-	default:
-		err = fmt.Errorf("process: unknown action %q", action)
-	}
-	return
-}

@@ -9,8 +9,10 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -23,6 +25,7 @@ import (
 	"github.com/Syntheresis/melta/internal/storage"
 	"github.com/Syntheresis/melta/internal/testassert"
 	"github.com/Syntheresis/melta/model"
+	"github.com/Syntheresis/melta/protocol"
 )
 
 // The composed standard-tools tests: the directly constructed baseline tools
@@ -86,18 +89,14 @@ func TestComposedToolsSettingsPublication(t *testing.T) {
 }
 
 // fakeJobs is the scriptable jobs.Jobs test double: it records every call
-// and serves scripted errors, reservations, and live results.
+// and serves scripted errors, reservations, and PIDs.
 type fakeJobs struct {
 	reserveErr error
 	startErr   error
-	live       []string
 
 	reserves int
 	aborted  []string
 	started  []jobs.StartRequest
-	reads    int
-	kills    int
-	lists    int
 }
 
 func (f *fakeJobs) Reserve() (string, error) {
@@ -110,39 +109,23 @@ func (f *fakeJobs) Reserve() (string, error) {
 
 func (f *fakeJobs) Abort(jobID string) { f.aborted = append(f.aborted, jobID) }
 
-func (f *fakeJobs) Start(req jobs.StartRequest) error {
+func (f *fakeJobs) Start(_ context.Context, req jobs.StartRequest) (int, error) {
 	f.started = append(f.started, req)
-	return f.startErr
+	if f.startErr != nil {
+		return 0, f.startErr
+	}
+	return 4242, nil
 }
-
-func (f *fakeJobs) Read(_, _ string) (string, error) {
-	f.reads++
-	return "", nil
-}
-
-func (f *fakeJobs) Preview(_, _ string) string { return "" }
-
-func (f *fakeJobs) Kill(_, _ string) error {
-	f.kills++
-	return nil
-}
-
-func (f *fakeJobs) List(string) string {
-	f.lists++
-	return ""
-}
-
-func (f *fakeJobs) Live(string) []string { return f.live }
 
 func (f *fakeJobs) StopJob(string, string) {}
 
 func (f *fakeJobs) Close() error { return nil }
 
-// realJobs constructs the real jobs service over one data root and registers
-// its Close with the test.
-func realJobs(t *testing.T, dataDir string) *jobs.Manager {
+// realJobs constructs the real jobs service and registers its Close with the
+// test.
+func realJobs(t *testing.T) *jobs.Manager {
 	t.Helper()
-	manager := jobs.New(dataDir)
+	manager := jobs.New()
 	t.Cleanup(func() { _ = manager.Close() })
 	return manager
 }
@@ -162,7 +145,7 @@ func openTools(t *testing.T, dataDir string) map[string]Tool {
 }
 
 // TestStandardToolsReservedAgainstShadowing proves the baseline tool universe:
-// the five standard tool values are constructed directly with no
+// the four standard tool values are constructed directly with no
 // registration, and a registration naming one standard tool is refused while
 // the extension's own names still register.
 func TestStandardToolsReservedAgainstShadowing(t *testing.T) {
@@ -181,7 +164,7 @@ func TestStandardToolsReservedAgainstShadowing(t *testing.T) {
 	defer stage.release()
 	testassert.Require(t, stage.tools["custom_tool"] != nil && stage.tools["read_file"] == nil, "registrations = %v, want only the extension's own name", stage.tools)
 	byID, _ := openToolsComposed(t, t.TempDir(), &fakeJobs{}, nil)
-	testassert.Equal(t, len(byID), 5)
+	testassert.Equal(t, len(byID), 4)
 }
 
 // stubManagedEnv returns one real manager bound to a throwaway .env whose
@@ -216,6 +199,19 @@ func (b scriptBackground) StartJob(ctx context.Context, _ string, spawn func(con
 	return spawn(ctx, func(harness.BackgroundCompletion) error { return nil })
 }
 
+// capturingBackground is the test BackgroundServices over real jobs: StartJob
+// runs the spawn inline and records each delivered completion.
+type capturingBackground struct {
+	completions chan harness.BackgroundCompletion
+}
+
+func (b *capturingBackground) StartJob(ctx context.Context, _ string, spawn func(context.Context, func(harness.BackgroundCompletion) error) error) error {
+	return spawn(ctx, func(completion harness.BackgroundCompletion) error {
+		b.completions <- completion
+		return nil
+	})
+}
+
 // harnessBackground is the production-shaped BackgroundServices over the
 // fixture Harness; the delivered signal fires when the job's deliver closure
 // reaches the Harness.
@@ -240,16 +236,16 @@ func (b *harnessBackground) StartJob(ctx context.Context, jobID string, spawn fu
 	})
 }
 
-// backgroundImmediatePattern is the retained complete immediate template;
-// the captured group is the job ID.
-var backgroundImmediatePattern = regexp.MustCompile("^Command running in the background with ID: `([0-9a-f]{8})`\\. You will be notified when it finishes\\. If your next steps do not depend on its output, continue with them; otherwise use process to read the output\\.\\nRunning in the background: `[^`]*`\\.$")
+// backgroundImmediatePattern is the complete process ID text; the captured
+// group is the leader's PID.
+var backgroundImmediatePattern = regexp.MustCompile(`^Running in the background, process ID ([0-9]+)\. The output will arrive when it ends\.$`)
 
-// assertBackgroundImmediate validates one complete retained immediate
-// template and returns its job ID.
+// assertBackgroundImmediate validates one complete process ID text and returns
+// its PID.
 func assertBackgroundImmediate(t *testing.T, content string) string {
 	t.Helper()
 	m := backgroundImmediatePattern.FindStringSubmatch(content)
-	testassert.Require(t, m != nil, "result %q does not match the retained background template", content)
+	testassert.Require(t, m != nil, "result %q does not match the process ID text", content)
 	return m[1]
 }
 
@@ -334,11 +330,12 @@ type toolsHarnessOpts struct {
 // tool values, wired with the admitted identity and the durable capture's
 // constraints exactly as production preparation wires them.
 type toolsHarness struct {
-	t         *testing.T
-	h         *harness.Harness
-	dataDir   string
-	workspace string
-	store     harness.Storage
+	t          *testing.T
+	h          *harness.Harness
+	dataDir    string
+	workspace  string
+	store      harness.Storage
+	toolOutput *liveToolOutput
 
 	mu        sync.Mutex
 	admission harness.EntryRef
@@ -366,20 +363,21 @@ func newToolsHarnessWith(t *testing.T, modelFn func(context.Context, model.Reque
 	var jobsValue jobs.Jobs
 	switch {
 	case opts.realJobs:
-		jobsValue = realJobs(t, dataDir)
+		jobsValue = realJobs(t)
 	case opts.jobsValue != nil:
 		jobsValue = opts.jobsValue
 	default:
 		jobsValue = &fakeJobs{}
 	}
-	byID, _ := openToolsComposed(t, dataDir, jobsValue, nil)
+	toolOutput := newLiveToolOutput(newObservation())
+	byID := newStandardTools(dataDir, jobsValue, toolOutput)
 	advertise := opts.advertise
 	if advertise == nil {
 		advertise = []string{"read_file", "write_file", "edit_file"}
 	}
 
 	owner, cancel := context.WithCancel(ctx)
-	th := &toolsHarness{t: t, dataDir: dataDir, workspace: workspace, store: store}
+	th := &toolsHarness{t: t, dataDir: dataDir, workspace: workspace, store: store, toolOutput: toolOutput}
 	deps := harness.Dependencies{
 		Storage: store,
 		Prepare: func(_ context.Context, _ harness.PreparationRequest) (harness.PreparedExecution, error) {
@@ -721,7 +719,7 @@ func TestRunCommandTextOutcomes(t *testing.T) {
 
 	t.Run("all-blank text runs as a no-op", func(t *testing.T) {
 		outcome := byID["run_command"](context.Background(), envCallContext(t, ws), makeCall(t, "run_command", `{"command":"   "}`))
-		testassert.Require(t, outcome.Result.Status == model.ResultSuccess && outcome.Result.Content == "(No output)", "result = %+v, want the retained no-op run", outcome.Result)
+		testassert.Require(t, outcome.Result.Status == model.ResultSuccess && outcome.Result.Content == "", "result = %+v, want the completed no-op run with no output", outcome.Result)
 	})
 
 	t.Run("empty command text is an argument error", func(t *testing.T) {
@@ -742,17 +740,27 @@ func TestRunCommandExecuteOutcomes(t *testing.T) {
 		testassert.Require(t, outcome.Result.Status == model.ResultSuccess && outcome.Result.Content == "ok", "result = %+v, want the command output", outcome.Result)
 	})
 
-	t.Run("nonzero exit settles exactly as the legacy engine settles the ExitError", func(t *testing.T) {
+	t.Run("a nonzero exit completes with its code", func(t *testing.T) {
+		outcome := byID["run_command"](context.Background(), tc, makeCall(t, "run_command", `{"command":"exit 3"}`))
+		testassert.Require(t, outcome.Result.Status == model.ResultSuccess && outcome.Result.Content == "Exit code: 3", "result = %+v, want the completed outcome carrying only its exit code", outcome.Result)
+	})
+
+	t.Run("a nonzero exit with output keeps the output and the exit code", func(t *testing.T) {
 		outcome := byID["run_command"](context.Background(), tc, makeCall(t, "run_command", `{"command":"printf fail && exit 7"}`))
-		testassert.Require(t, outcome.Result.Status == model.ResultError && outcome.Result.Content == "Error: Exit code 7\nfail", "result = %+v, want the engine's error settlement with the ExitError output", outcome.Result)
+		testassert.Require(t, outcome.Result.Status == model.ResultSuccess && outcome.Result.Content == "fail\nExit code: 7", "result = %+v, want the completed outcome with the output and its exit code", outcome.Result)
 	})
 
-	t.Run("a configured timeout settles as an error result with the retained text", func(t *testing.T) {
+	t.Run("a configured timeout settles as an error result with the timeout text", func(t *testing.T) {
 		outcome := byID["run_command"](context.Background(), tc, makeCall(t, "run_command", `{"command":"sleep 5","timeout":1}`))
-		testassert.Require(t, outcome.Result.Status == model.ResultError && strings.HasPrefix(outcome.Result.Content, "Error: Exit code -1 (timeout)\n"), "result = %+v, want the retained timeout text as an error result", outcome.Result)
+		testassert.Require(t, outcome.Result.Status == model.ResultError && outcome.Result.Content == "The command timed out after 1 seconds, before it finished. It produced no output.", "result = %+v, want the timeout text as an error result", outcome.Result)
 	})
 
-	t.Run("cancellation settles as an interrupted result with the retained text", func(t *testing.T) {
+	t.Run("a leader killed by a signal settles as an error result", func(t *testing.T) {
+		outcome := byID["run_command"](context.Background(), tc, makeCall(t, "run_command", `{"command":"kill -TERM $$"}`))
+		testassert.Require(t, outcome.Result.Status == model.ResultError && outcome.Result.Content == "The command was killed by signal SIGTERM before it finished. It produced no output.", "result = %+v, want the killed text with SIGTERM", outcome.Result)
+	})
+
+	t.Run("cancellation settles as an interrupted result with the cancelled text", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		outcomeCh := make(chan struct {
 			Status model.ToolResultStatus
@@ -769,7 +777,7 @@ func TestRunCommandExecuteOutcomes(t *testing.T) {
 		cancel()
 		select {
 		case outcome := <-outcomeCh:
-			testassert.Require(t, outcome.Status == model.ResultInterrupted && outcome.Body == "command cancelled", "outcome = (%v, %q), want the retained cancellation text as interrupted", outcome.Status, outcome.Body)
+			testassert.Require(t, outcome.Status == model.ResultInterrupted && outcome.Body == "The command was cancelled before it finished. It produced no output.", "outcome = (%v, %q), want the cancelled text as interrupted", outcome.Status, outcome.Body)
 		case <-time.After(5 * time.Second):
 			t.Fatal("cancelled command did not return")
 		}
@@ -974,24 +982,24 @@ func TestFailedCallRetainsEarlierSnapshot(t *testing.T) {
 	}
 }
 
-// TestBackgroundStartFailuresRenderOneWrapperAndAbortReservation pins the one
-// error wrapper for every background start failure and the reservation abort
-// on the StartJob error path.
-func TestBackgroundStartFailuresRenderOneWrapperAndAbortReservation(t *testing.T) {
+// TestBackgroundStartFailuresRenderStartFailureTextAndAbortReservation pins
+// the start-failure text for every background start failure and the
+// reservation abort on the StartJob error path.
+func TestBackgroundStartFailuresRenderStartFailureTextAndAbortReservation(t *testing.T) {
 	ws := t.TempDir()
 
-	t.Run("handoff rejection renders through the wrapper and aborts the reservation", func(t *testing.T) {
+	t.Run("handoff rejection renders the start-failure text and aborts the reservation", func(t *testing.T) {
 		fake := &fakeJobs{}
 		byID, _ := openToolsComposed(t, t.TempDir(), fake, nil)
 		tc := callToolContext(ws)
 		tc.SubprocessEnv = testSubprocessEnv(stubManagedEnv(t))
 		tc.Background = &scriptBackground{startErr: errors.New("background group is closed or stopping")}
 		outcome := byID["run_command"](context.Background(), tc, makeCall(t, "run_command", `{"command":"true","background":true}`))
-		testassert.Require(t, outcome.Result.Status == model.ResultError && outcome.Result.Content == "run_command: background start: background group is closed or stopping", "result = %+v, want the one wrapper over the handoff rejection", outcome.Result)
+		testassert.Require(t, outcome.Result.Status == model.ResultError && outcome.Result.Content == "The command could not be started: background group is closed or stopping.", "result = %+v, want the start-failure text", outcome.Result)
 		testassert.Require(t, len(fake.aborted) == 1 && fake.aborted[0] == "b0b0b0b0" && len(fake.started) == 0, "aborted = %v, want the reservation aborted once; got %v, want %v", fake.aborted, len(fake.started), 0)
 	})
 
-	t.Run("spawn failure renders through the wrapper and aborts the reservation", func(t *testing.T) {
+	t.Run("spawn failure renders the start-failure text and aborts the reservation", func(t *testing.T) {
 		fake := &fakeJobs{startErr: errors.New("spawn boom")}
 		toolOutput := newLiveToolOutput(newObservation())
 		byID := newStandardTools(t.TempDir(), fake, toolOutput)
@@ -1000,20 +1008,20 @@ func TestBackgroundStartFailuresRenderOneWrapperAndAbortReservation(t *testing.T
 		tc.Background = &scriptBackground{}
 		call := makeCall(t, "run_command", `{"command":"true","background":true}`)
 		outcome := byID["run_command"](context.Background(), tc, call)
-		testassert.Require(t, outcome.Result.Status == model.ResultError && outcome.Result.Content == "run_command: background start: spawn boom", "result = %+v, want the one wrapper over the spawn failure", outcome.Result)
+		testassert.Require(t, outcome.Result.Status == model.ResultError && outcome.Result.Content == "The command could not be started: spawn boom.", "result = %+v, want the start-failure text", outcome.Result)
 		testassert.Require(t, len(fake.aborted) == 1 && fake.aborted[0] == "b0b0b0b0" && len(fake.started) == 1, "aborted = %v, want the reservation aborted once; got %v, want %v", fake.aborted, len(fake.started), 1)
 		_, live := toolOutput.preview(tc.AdmittedEntry.SessionID, tc.OperationID, call.ID)
 		testassert.Require(t, !live, "failed background call still has a registered output preview")
 	})
 
-	t.Run("reserve failure renders through the wrapper without an abort", func(t *testing.T) {
+	t.Run("reserve failure renders the start-failure text without an abort", func(t *testing.T) {
 		fake := &fakeJobs{reserveErr: errors.New("process: manager is closed")}
 		byID, _ := openToolsComposed(t, t.TempDir(), fake, nil)
 		tc := callToolContext(ws)
 		tc.SubprocessEnv = testSubprocessEnv(stubManagedEnv(t))
 		tc.Background = &scriptBackground{}
 		outcome := byID["run_command"](context.Background(), tc, makeCall(t, "run_command", `{"command":"true","background":true}`))
-		testassert.Require(t, outcome.Result.Status == model.ResultError && outcome.Result.Content == "run_command: background start: process: manager is closed", "result = %+v, want the one wrapper over the reserve failure", outcome.Result)
+		testassert.Require(t, outcome.Result.Status == model.ResultError && outcome.Result.Content == "The command could not be started: process: manager is closed.", "result = %+v, want the start-failure text", outcome.Result)
 		testassert.Require(t, len(fake.aborted) == 0 && fake.reserves == 1, "aborted = %v, want no abort when the reservation never existed; got %v, want %v", fake.aborted, fake.reserves, 1)
 	})
 }
@@ -1028,12 +1036,13 @@ func TestRunCommandConcurrentManagedWritesSpawnChildren(t *testing.T) {
 	testassert.NoError(t, os.Unsetenv(managedKey))
 	managed := stubManagedEnv(t)
 	jobsDir := t.TempDir()
-	jobsInst := realJobs(t, jobsDir)
+	jobsInst := realJobs(t)
 	byID := newStandardTools(jobsDir, jobsInst, newLiveToolOutput(newObservation()))
 	ws := t.TempDir()
 	tc := callToolContext(ws)
 	tc.SubprocessEnv = testSubprocessEnv(managed)
-	tc.Background = &scriptBackground{}
+	bg := &capturingBackground{completions: make(chan harness.BackgroundCompletion, 8)}
+	tc.Background = bg
 
 	// One synchronous managed write proves the writer path works before any
 	// child spawns, so a failed or unscheduled writer cannot pass vacuously.
@@ -1081,7 +1090,7 @@ func TestRunCommandConcurrentManagedWritesSpawnChildren(t *testing.T) {
 	command := `printf '%s|%s' "$MELTA_CONCURRENT_EXTERNAL" "$MELTA_CONCURRENT_MANAGED"`
 	fgArgs, err := json.Marshal(map[string]any{"command": command})
 	testassert.NoError(t, err)
-	bgArgs, err := json.Marshal(map[string]any{"command": command + "; sleep 30", "background": true})
+	bgArgs, err := json.Marshal(map[string]any{"command": command, "background": true})
 	testassert.NoError(t, err)
 
 	for i := 0; i < 20; i++ {
@@ -1092,23 +1101,13 @@ func TestRunCommandConcurrentManagedWritesSpawnChildren(t *testing.T) {
 	for i := 0; i < 5; i++ {
 		outcome := byID["run_command"](context.Background(), tc, makeCall(t, "run_command", string(bgArgs)))
 		testassert.Require(t, outcome.Result.Status == model.ResultSuccess, "background child %d = %+v, want the immediate success", i, outcome.Result)
-		jobID := assertBackgroundImmediate(t, outcome.Result.Content)
-		deadline := time.Now().Add(15 * time.Second)
-		output := ""
-		for time.Now().Before(deadline) {
-			got, rerr := jobsInst.Read(testSessionID, jobID)
-			if rerr == nil && strings.Contains(got, "sibling-value|") {
-				output = got
-				break
-			}
-			time.Sleep(20 * time.Millisecond)
+		var completion harness.BackgroundCompletion
+		select {
+		case completion = <-bg.completions:
+		case <-time.After(15 * time.Second):
+			t.Fatalf("the background child %d delivered no completion", i)
 		}
-		testassert.Require(t, output != "", "the background child %d never produced its output", i)
-		checkOutput("background", output)
-		{
-			rerr := jobsInst.Kill(testSessionID, jobID)
-			testassert.Require(t, rerr == nil, "kill background child %d: %v", i, rerr)
-		}
+		checkOutput("background", completion.Content)
 	}
 	stopWriter()
 	wg.Wait()
@@ -1123,39 +1122,34 @@ func TestRunCommandConcurrentManagedWritesSpawnChildren(t *testing.T) {
 // environment carries the unlisted user key and never the managed key —
 // connected through a real manager AFTER the call was prepared and before the
 // actual child start, so the call-time producer, not any Prepare-time copy,
-// does the scrubbing.
+// does the scrubbing. The child's output is observed through its completion.
 func TestBackgroundJobEnvironmentScrubsManagedKey(t *testing.T) {
 	t.Setenv("MELTA_BG_UNLISTED", "early-value")
 	t.Setenv("MELTA_BG_MANAGED", "managed-secret") // cleanup reservation only
 	testassert.NoError(t, os.Unsetenv("MELTA_BG_MANAGED"))
 	dataDir := t.TempDir()
-	jobsInst := realJobs(t, dataDir)
+	jobsInst := realJobs(t)
 	byID := newStandardTools(dataDir, jobsInst, newLiveToolOutput(newObservation()))
 	managed := stubManagedEnv(t)
 	ws := t.TempDir()
 	tc := callToolContext(ws)
 	tc.SubprocessEnv = testSubprocessEnv(managed)
-	tc.Background = &scriptBackground{}
+	bg := &capturingBackground{completions: make(chan harness.BackgroundCompletion, 1)}
+	tc.Background = bg
 	// The environment changes before the child starts: the
 	// external sibling changes and the key connects. The job must see the
 	// later sibling and no managed key.
 	t.Setenv("MELTA_BG_UNLISTED", "visible-value")
 	testassert.NoError(t, managed.TrySet("MELTA_BG_MANAGED", "managed-secret"))
-	outcome := byID["run_command"](context.Background(), tc, makeCall(t, "run_command", `{"command":"printf '%s|%s' \"$MELTA_BG_UNLISTED\" \"$MELTA_BG_MANAGED\"; sleep 30","background":true}`))
+	outcome := byID["run_command"](context.Background(), tc, makeCall(t, "run_command", `{"command":"printf '%s|%s' \"$MELTA_BG_UNLISTED\" \"$MELTA_BG_MANAGED\"","background":true}`))
 	testassert.Require(t, outcome.Result.Status == model.ResultSuccess, "result = %+v, want the background start to succeed", outcome.Result)
-	jobID := assertBackgroundImmediate(t, outcome.Result.Content)
-	deadline := time.Now().Add(15 * time.Second)
-	var output string
-	for time.Now().Before(deadline) {
-		got, err := jobsInst.Read(testSessionID, jobID)
-		if err == nil && strings.Contains(got, "visible-value|") {
-			output = got
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
+	var completion harness.BackgroundCompletion
+	select {
+	case completion = <-bg.completions:
+	case <-time.After(15 * time.Second):
+		t.Fatal("the background job delivered no completion")
 	}
-	testassert.Require(t, output != "", "the background job never produced its output")
-	testassert.Require(t, !strings.Contains(output, "managed-secret"), "job output %q carries the managed key", output)
+	testassert.Require(t, completion.Content == "visible-value|", "job completion = %q, want the later sibling and no managed key", completion.Content)
 }
 
 // completionTextIn returns the first completion block's content carried by a
@@ -1176,12 +1170,233 @@ func completionTextIn(req model.Request) string {
 	return ""
 }
 
-// TestBackgroundStartRealProcessDeliversTruncatedSteeringCompletion drives a
+// TestBackgroundStopByProcessIDKillsTheGroup proves the stop by process ID:
+// a TERM-ignoring command with a child is started in the background, its live
+// preview shows the child is running, a foreground kill of the process group
+// ends every process of it, and the completion is the killed text with
+// SIGKILL.
+func TestBackgroundStopByProcessIDKillsTheGroup(t *testing.T) {
+	dataDir := t.TempDir()
+	jobsInst := realJobs(t)
+	toolOutput := newLiveToolOutput(newObservation())
+	byID := newStandardTools(dataDir, jobsInst, toolOutput)
+	tc := callToolContext(t.TempDir())
+	tc.SubprocessEnv = testSubprocessEnv(stubManagedEnv(t))
+	bg := &capturingBackground{completions: make(chan harness.BackgroundCompletion, 1)}
+	tc.Background = bg
+
+	outcome := byID["run_command"](context.Background(), tc, makeCall(t, "run_command", `{"command":"trap '' TERM; sleep 30 & echo ready; wait","background":true}`))
+	testassert.Require(t, outcome.Result.Status == model.ResultSuccess, "result = %+v, want the background start to succeed", outcome.Result)
+	pid := assertBackgroundImmediate(t, outcome.Result.Content)
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		preview, _ := toolOutput.preview(tc.AdmittedEntry.SessionID, tc.OperationID, "call-1")
+		if strings.Contains(preview, "ready") {
+			break
+		}
+		testassert.Require(t, time.Now().Before(deadline), "the live preview never showed the child's output")
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	stop := byID["run_command"](context.Background(), tc, makeCall(t, "run_command", fmt.Sprintf(`{"command":"kill -KILL -%s"}`, pid)))
+	testassert.Require(t, stop.Result.Status == model.ResultSuccess, "stop = %+v, want success", stop.Result)
+	var completion harness.BackgroundCompletion
+	select {
+	case completion = <-bg.completions:
+	case <-time.After(15 * time.Second):
+		t.Fatal("the stopped command delivered no completion")
+	}
+	testassert.Require(t, strings.HasPrefix(completion.Content, "The command was killed by signal SIGKILL before it finished. Its output up to that point:\n") && strings.Contains(completion.Content, "ready"), "completion = %q, want the killed text with SIGKILL and the child's output", completion.Content)
+	groupGone := time.Now().Add(5 * time.Second)
+	for {
+		err := syscall.Kill(-mustAtoi(t, pid), 0)
+		if errors.Is(err, syscall.ESRCH) {
+			break
+		}
+		testassert.Require(t, err == nil, "group probe = %v, want ESRCH", err)
+		testassert.Require(t, time.Now().Before(groupGone), "a process of the stopped group remains")
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// mustAtoi converts a decimal process ID for the group check.
+func mustAtoi(t *testing.T, text string) int {
+	t.Helper()
+	pid, err := strconv.Atoi(text)
+	testassert.Require(t, err == nil, "process ID %q: %v", text, err)
+	return pid
+}
+
+// TestCommandParityForegroundAndBackground proves the foreground and
+// background modes produce the same text for the same command and settings at
+// the maximum output settings, apart from the spill file's path, and keep the
+// exit-code line. Both contents are read from the in-process harness history
+// facts, so no encoding sits between the two sides.
+func TestCommandParityForegroundAndBackground(t *testing.T) {
+	commands := []string{
+		`head -c 131072 /dev/zero | tr '\0' '\377'; exit 3`,
+		`awk 'BEGIN { for (i=0;i<25;i++) { for (j=0;j<5001;j++) printf "\360\237\230\200"; printf "\n" } exit 3 }'`,
+	}
+	invocation, err := ConfiguredInvocationForTest(`{"max_output_bytes":131072,"read_line_max_chars":5000}`, `{}`, "", nil)
+	testassert.NoError(t, err)
+	modelFn := func(_ context.Context, req model.Request, _ model.Extra) (model.Stream, error) {
+		if requestMessageRole(req) == "tool" {
+			return stopStream("done"), nil
+		}
+		user := requestUserText(req)
+		switch {
+		case strings.Contains(user, "<background-completion"):
+			return stopStream("done"), nil
+		case strings.HasPrefix(user, "parity fg "):
+			i := mustAtoi(t, strings.TrimPrefix(user, "parity fg "))
+			return toolCallStream(fmt.Sprintf("call-fg-%d", i), "run_command", fmt.Sprintf(`{"command":%q}`, commands[i])), nil
+		case strings.HasPrefix(user, "parity bg "):
+			i := mustAtoi(t, strings.TrimPrefix(user, "parity bg "))
+			return toolCallStream(fmt.Sprintf("call-bg-%d", i), "run_command", fmt.Sprintf(`{"command":%q,"background":true}`, commands[i])), nil
+		default:
+			return stopStream("done"), nil
+		}
+	}
+	th := newToolsHarnessWith(t, modelFn, toolsHarnessOpts{
+		realJobs:      true,
+		advertise:     []string{"run_command"},
+		background:    &harnessBackground{},
+		invocation:    invocation,
+		subprocessEnv: testSubprocessEnv(stubManagedEnv(t)),
+		store:         storage.NewMemory(),
+	})
+	sessionID := th.createSession()
+
+	spillPath := regexp.MustCompile(`saved to: [^\]]+`)
+	normalize := func(text string) string { return spillPath.ReplaceAllString(text, "saved to: <spill>") }
+
+	for i, command := range commands {
+		th.submitAllowBuffered(sessionID, fmt.Sprintf("op-fg-%d", i), fmt.Sprintf("parity fg %d", i))
+		th.awaitSettled(sessionID, fmt.Sprintf("op-fg-%d", i))
+		th.submitAllowBuffered(sessionID, fmt.Sprintf("op-bg-%d", i), fmt.Sprintf("parity bg %d", i))
+		th.awaitSettled(sessionID, fmt.Sprintf("op-bg-%d", i))
+
+		facts := awaitHarnessCompletion(t, th, sessionID, command)
+		foreground := harnessToolResultContent(t, facts, fmt.Sprintf("call-fg-%d", i))
+		background := harnessCompletionContent(t, facts, command)
+		testassert.Require(t, strings.HasSuffix(foreground, "Exit code: 3"), "foreground result = %q, want the settled text ending with the exit code", foreground)
+		testassert.Require(t, strings.HasSuffix(background, "Exit code: 3"), "background completion = %q, want the delivered text ending with the exit code", background)
+		testassert.Require(t, normalize(foreground) == normalize(background), "foreground text = %q, background text = %q, want the same text apart from the spill path", foreground, background)
+	}
+}
+
+// awaitHarnessCompletion waits until the in-process harness history carries
+// the background completion with the given label.
+func awaitHarnessCompletion(t *testing.T, th *toolsHarness, sessionID, label string) []harness.HistoryFact {
+	t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		facts := harnessHistoryFacts(t, th, sessionID)
+		for _, fact := range facts {
+			if fact.BackgroundCompletion != nil && fact.BackgroundCompletion.Label == label {
+				return facts
+			}
+		}
+		testassert.Require(t, time.Now().Before(deadline), "the completion with label %q never reached the harness history", label)
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// harnessHistoryFacts reads one Session's complete committed facts through the
+// harness history view.
+func harnessHistoryFacts(t *testing.T, th *toolsHarness, sessionID string) []harness.HistoryFact {
+	t.Helper()
+	view, err := th.h.ReadSessionView(context.Background(), sessionID)
+	testassert.NoError(t, err)
+	headers := view.History.HistoryHeaders()
+	ids := make([]string, len(headers))
+	for i, header := range headers {
+		ids[i] = header.EntryID
+	}
+	return view.History.HistoryFacts(ids)
+}
+
+// harnessToolResultContent returns one settled tool result's content from the
+// in-process harness history facts.
+func harnessToolResultContent(t *testing.T, facts []harness.HistoryFact, callID string) string {
+	t.Helper()
+	for _, fact := range facts {
+		if fact.ToolResult != nil && fact.ToolResult.ToolCallID == callID {
+			return fact.ToolResult.Content
+		}
+	}
+	t.Fatalf("no harness tool result for %s", callID)
+	return ""
+}
+
+// harnessCompletionContent returns one delivered background completion's
+// content from the in-process harness history facts.
+func harnessCompletionContent(t *testing.T, facts []harness.HistoryFact, label string) string {
+	t.Helper()
+	for _, fact := range facts {
+		if fact.BackgroundCompletion != nil && fact.BackgroundCompletion.Label == label {
+			return fact.BackgroundCompletion.Content
+		}
+	}
+	t.Fatalf("no harness completion with label %q", label)
+	return ""
+}
+
+// projectedToolCalls returns every tool call read through the protocol history
+// projection.
+func projectedToolCalls(t *testing.T, items []protocol.ConversationItem) []protocol.ToolCallView {
+	t.Helper()
+	var calls []protocol.ToolCallView
+	for _, item := range items {
+		if kind, _ := item.Discriminator(); kind != "assistant" {
+			continue
+		}
+		assistant, err := item.AsAssistantItem()
+		testassert.NoError(t, err)
+		calls = append(calls, assistant.ToolCalls...)
+	}
+	return calls
+}
+
+// projectedToolCallCount counts the projected calls carrying one call ID.
+func projectedToolCallCount(t *testing.T, items []protocol.ConversationItem, callID string) int {
+	t.Helper()
+	count := 0
+	for _, call := range projectedToolCalls(t, items) {
+		if call.Id == callID {
+			count++
+		}
+	}
+	return count
+}
+
+// backgroundStartCount counts the projected run_command calls that requested a
+// background start.
+func backgroundStartCount(t *testing.T, items []protocol.ConversationItem) int {
+	t.Helper()
+	count := 0
+	for _, call := range projectedToolCalls(t, items) {
+		if call.Name != "run_command" {
+			continue
+		}
+		var args struct {
+			Background bool `json:"background"`
+		}
+		if err := json.Unmarshal([]byte(call.Arguments), &args); err != nil {
+			continue
+		}
+		if args.Background {
+			count++
+		}
+	}
+	return count
+}
+
+// TestBackgroundStartRealProcessDeliversSteeringCompletion drives a
 // background start against a real short-lived process through the real
-// Harness bridge: the immediate result is the retained template, the
-// completion is delivered as steering input into the running operation, and
-// the composed completion text is truncated at the configured bound.
-func TestBackgroundStartRealProcessDeliversTruncatedSteeringCompletion(t *testing.T) {
+// Harness bridge: the immediate result is the process ID text, and the
+// command's text is delivered as steering input into the running operation.
+func TestBackgroundStartRealProcessDeliversSteeringCompletion(t *testing.T) {
 	delivered := make(chan struct{}, 1)
 	bg := &harnessBackground{delivered: delivered}
 	invocation, err := ConfiguredInvocationForTest("", `{"max_output_bytes":1024}`, "", nil)
@@ -1231,7 +1446,7 @@ func TestBackgroundStartRealProcessDeliversTruncatedSteeringCompletion(t *testin
 	results := th.readToolResults(session)
 	immediate := results["call-bg"]
 	testassert.Require(t, immediate.Status == model.ResultSuccess, "immediate result = %+v, want success", immediate)
-	jobID := assertBackgroundImmediate(t, immediate.Content)
+	pid := assertBackgroundImmediate(t, immediate.Content)
 
 	mu.Lock()
 	gotCompletion := completion
@@ -1244,16 +1459,13 @@ func TestBackgroundStartRealProcessDeliversTruncatedSteeringCompletion(t *testin
 		mu.Unlock()
 	}
 	testassert.Require(t, gotCompletion != "", "the completion never reached a model boundary as steering input")
-	if len(gotCompletion) > 1024 || !strings.HasSuffix(gotCompletion, "\n[truncated]") || !utf8.ValidString(gotCompletion) {
-		t.Fatalf("completion length = %d, want the text capped at 1024 bytes with the trailing marker and a complete UTF-8 prefix", len(gotCompletion))
-	}
-	testassert.Require(t, strings.Contains(gotCompletion, "Background process "+jobID), "completion = %q, want it to name the started job %q", gotCompletion, jobID)
+	testassert.Require(t, len(gotCompletion) == 1000 && utf8.ValidString(gotCompletion), "completion length = %d, want the command's 1000-byte output as valid UTF-8", len(gotCompletion))
 
 	entries, err := th.store.ReadEntries(context.Background(), session, 0)
 	testassert.NoError(t, err)
 	found := false
 	for _, entry := range entries {
-		if entry.Kind != harness.EntryBackgroundCompletion || !strings.Contains(string(entry.Payload), "Background process ") {
+		if entry.Kind != harness.EntryBackgroundCompletion {
 			continue
 		}
 		var wire struct {
@@ -1261,128 +1473,21 @@ func TestBackgroundStartRealProcessDeliversTruncatedSteeringCompletion(t *testin
 			Content string `json:"content"`
 		}
 		testassert.NoError(t, json.Unmarshal(entry.Payload, &wire))
-		testassert.Require(t, wire.ID == jobID && strings.Contains(wire.Content, "Background process "+jobID), "completion entry = %+v, want the job %s", wire, jobID)
+		if wire.ID != pid {
+			continue
+		}
+		testassert.Require(t, wire.Content == gotCompletion, "completion entry = %+v, want the delivered command text", wire)
 		found = true
 	}
 	testassert.Require(t, found, "no background completion entry carries the delivered completion")
 }
 
-// reserveAndStart seeds one real background job on the composed capability.
-func reserveAndStart(t *testing.T, jobsInst jobs.Jobs, workspace, command string) string {
-	t.Helper()
-	id, err := jobsInst.Reserve()
-	testassert.NoError(t, err)
-	testassert.NoError(t, jobsInst.Start(jobs.StartRequest{
-		JobID:     id,
-		SessionID: testSessionID,
-		Workspace: workspace,
-		Command:   command,
-		Env:       os.Environ(),
-	}))
-	return id
-}
-
-// TestProcessToolReturnsRetainedActionResults reproduces every legacy
-// process action's result text against a real jobs capability, including
-// session ownership and the capability's unknown-ID text for unknown and
-// foreign identities.
-func TestProcessToolReturnsRetainedActionResults(t *testing.T) {
-	jobsDir := t.TempDir()
-	jobsInst := realJobs(t, jobsDir)
-	byID := newStandardTools(jobsDir, jobsInst, newLiveToolOutput(newObservation()))
-	process := byID["process"]
-	ws := t.TempDir()
-	tc := callToolContext(ws)
-
-	t.Run("empty list retains the empty text", func(t *testing.T) {
-		outcome := process(context.Background(), tc, makeCall(t, "process", `{"action":"list"}`))
-		testassert.Require(t, outcome.Result.Status == model.ResultSuccess && outcome.Result.Content == "No background processes.", "result = %+v, want the retained empty list text", outcome.Result)
-	})
-
-	runningID := reserveAndStart(t, jobsInst, ws, "sleep 30")
-	outID := reserveAndStart(t, jobsInst, ws, "printf hello; sleep 30")
-
-	t.Run("list carries the retained line format", func(t *testing.T) {
-		outcome := process(context.Background(), tc, makeCall(t, "process", `{"action":"list"}`))
-		testassert.Require(t, outcome.Result.Status == model.ResultSuccess && strings.Contains(outcome.Result.Content, runningID) && strings.Contains(outcome.Result.Content, "sleep 30") && strings.Contains(outcome.Result.Content, "(running for"), "result = %+v, want success; list = %q, want the retained running line for the seeded job", outcome.Result, outcome.Result.Content)
-	})
-
-	t.Run("read of a silent running job retains the placeholder", func(t *testing.T) {
-		outcome := process(context.Background(), tc, makeCall(t, "process", fmt.Sprintf(`{"action":"read","id":"%s"}`, runningID)))
-		testassert.Require(t, outcome.Result.Status == model.ResultSuccess && outcome.Result.Content == "(No output yet)", "result = %+v, want the retained empty-output placeholder", outcome.Result)
-	})
-
-	t.Run("read carries the job's captured output", func(t *testing.T) {
-		deadline := time.Now().Add(15 * time.Second)
-		for time.Now().Before(deadline) {
-			got, err := jobsInst.Read(testSessionID, outID)
-			if err == nil && strings.Contains(got, "hello") {
-				break
-			}
-			time.Sleep(20 * time.Millisecond)
-		}
-		outcome := process(context.Background(), tc, makeCall(t, "process", fmt.Sprintf(`{"action":"read","id":"%s"}`, outID)))
-		testassert.Require(t, outcome.Result.Status == model.ResultSuccess && strings.Contains(outcome.Result.Content, "hello"), "result = %+v, want the captured job output", outcome.Result)
-	})
-
-	t.Run("a foreign session id reaches the capability and returns the same text", func(t *testing.T) {
-		tcForeign := callToolContext(ws)
-		tcForeign.AdmittedEntry.SessionID = "ffffffffffffffffffffffffffffffff"
-		outcome := process(context.Background(), tcForeign, makeCall(t, "process", fmt.Sprintf(`{"action":"kill","id":"%s"}`, runningID)))
-		want := fmt.Sprintf("process: no process with ID %q", runningID)
-		testassert.Require(t, outcome.Result.Status == model.ResultError && outcome.Result.Content == want, "result = %+v, want %q", outcome.Result, want)
-	})
-
-	t.Run("kill retains the terminated text", func(t *testing.T) {
-		outcome := process(context.Background(), tc, makeCall(t, "process", fmt.Sprintf(`{"action":"kill","id":"%s"}`, runningID)))
-		want := fmt.Sprintf("Process %s terminated.", runningID)
-		testassert.Require(t, outcome.Result.Status == model.ResultSuccess && outcome.Result.Content == want, "result = %+v, want %q", outcome.Result, want)
-		outcome = process(context.Background(), tc, makeCall(t, "process", fmt.Sprintf(`{"action":"kill","id":"%s"}`, outID)))
-		want = fmt.Sprintf("Process %s terminated.", outID)
-		testassert.Require(t, outcome.Result.Status == model.ResultSuccess && outcome.Result.Content == want, "result = %+v, want %q", outcome.Result, want)
-	})
-
-	t.Run("an unknown id reaches the capability and returns the retained text", func(t *testing.T) {
-		for _, action := range []string{"read", "kill"} {
-			for _, id := range []string{"deadbeef", "xyz", "DEADBEEF", "deadbeeg"} {
-				outcome := process(context.Background(), tc, makeCall(t, "process", fmt.Sprintf(`{"action":%q,"id":%q}`, action, id)))
-				want := fmt.Sprintf("process: no process with ID %q", id)
-				testassert.Require(t, outcome.Result.Status == model.ResultError && outcome.Result.Content == want, "%s id %q: result = %+v, want %q", action, id, outcome.Result, want)
-			}
-		}
-	})
-}
-
-// TestProcessToolInvalidArgumentsReturnErrors pins the validation outcomes:
-// missing ids and unknown actions return error results without calling the
-// jobs capability.
-func TestProcessToolInvalidArgumentsReturnErrors(t *testing.T) {
-	fake := &fakeJobs{}
-	byID, _ := openToolsComposed(t, t.TempDir(), fake, nil)
-	process := byID["process"]
-	ws := t.TempDir()
-	cases := []struct {
-		args string
-		want string
-	}{
-		{`{"action":"read"}`, "process: id is required for read"},
-		{`{"action":"kill"}`, "process: id is required for kill"},
-		{`{"action":"drop","id":"deadbeef"}`, `process: unknown action "drop"`},
-		{`{}`, `process: unknown action ""`},
-	}
-	for _, tc := range cases {
-		outcome := process(context.Background(), callToolContext(ws), makeCall(t, "process", tc.args))
-		testassert.Require(t, outcome.Result.Status == model.ResultError && outcome.Result.Content == tc.want, "%s: result = %+v, want error %q", tc.args, outcome.Result, tc.want)
-	}
-	testassert.Require(t, fake.reserves == 0 && fake.reads == 0 && fake.kills == 0 && fake.lists == 0, "capability calls = reserves %d reads %d kills %d lists %d, want none", fake.reserves, fake.reads, fake.kills, fake.lists)
-}
-
-// TestComposedCheckDenialSettlesOnlyTheCall refuses the background command and
-// process call without reaching jobs, while a later allowed write still runs.
+// TestComposedCheckDenialSettlesOnlyTheCall refuses the background command
+// without reaching jobs, while a later allowed write still runs.
 func TestComposedCheckDenialSettlesOnlyTheCall(t *testing.T) {
 	fake := &fakeJobs{}
 	hook := harness.ToolCheckHook{ID: "restrict", ExtensionID: "test", Run: func(_ context.Context, call model.ToolCall) (*string, error) {
-		if call.Name == "run_command" || call.Name == "process" {
+		if call.Name == "run_command" {
 			reason := "restricted"
 			return &reason, nil
 		}
@@ -1399,8 +1504,6 @@ func TestComposedCheckDenialSettlesOnlyTheCall(t *testing.T) {
 		case 1:
 			return toolCallStream("call-bg", "run_command", `{"command":"true","background":true}`), nil
 		case 2:
-			return toolCallStream("call-list", "process", `{"action":"list"}`), nil
-		case 3:
 			return toolCallStream("call-write", "write_file", `{"path":"out.txt","content":"written"}`), nil
 		default:
 			return stopStream("done"), nil
@@ -1408,7 +1511,7 @@ func TestComposedCheckDenialSettlesOnlyTheCall(t *testing.T) {
 	}
 	th := newToolsHarnessWith(t, modelFn, toolsHarnessOpts{
 		jobsValue:  fake,
-		advertise:  []string{"run_command", "process", "write_file"},
+		advertise:  []string{"run_command", "write_file"},
 		checkHooks: []harness.ToolCheckHook{hook},
 	})
 	session := th.createSession()
@@ -1416,19 +1519,17 @@ func TestComposedCheckDenialSettlesOnlyTheCall(t *testing.T) {
 	rec := th.awaitSettled(session, "op-1")
 	testassert.Require(t, rec.State.Status == harness.OperationSuccess, "operation settled %q, want success: %+v", rec.State.Status, rec.State.Terminal)
 	results := th.readToolResults(session)
-	testassert.Equal(t, len(results), 3)
-	for _, id := range []string{"call-bg", "call-list"} {
-		got := results[id]
-		testassert.Require(t, got.Status == model.ResultDenied && got.Content == "restricted", "%s = %+v, want the hook's denial", id, got)
-	}
+	testassert.Equal(t, len(results), 2)
+	got := results["call-bg"]
+	testassert.Require(t, got.Status == model.ResultDenied && got.Content == "restricted", "call-bg = %+v, want the hook's denial", got)
 	write := results["call-write"]
 	testassert.Require(t, write.Status == model.ResultSuccess && strings.Contains(write.Content, "Wrote"), "call-write = %+v, want the later allowed call to run", write)
 	{
 		data, err := os.ReadFile(filepath.Join(th.workspace, "out.txt"))
 		testassert.Require(t, err == nil && string(data) == "written", "written file = (%q, %v), want the later write on disk", data, err)
 	}
-	if fake.reserves != 0 || len(fake.started) != 0 || fake.lists != 0 {
-		t.Fatalf("capability calls = reserves %d started %d lists %d, want none behind the denials", fake.reserves, len(fake.started), fake.lists)
+	if fake.reserves != 0 || len(fake.started) != 0 {
+		t.Fatalf("capability calls = reserves %d started %d, want none behind the denials", fake.reserves, len(fake.started))
 	}
 }
 

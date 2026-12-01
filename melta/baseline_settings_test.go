@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/Syntheresis/melta/harness"
 	"github.com/Syntheresis/melta/internal/jobs"
@@ -22,7 +21,7 @@ import (
 func baselineSettingsConfigDocument(endpoint string) string {
 	return strings.TrimSuffix(compactPrepConfigDocument(endpoint), "}") +
 		`,"tools":{"read_max_lines":77,"unknown_tool_member":1},` +
-		`"jobs":{"max_output_bytes":1024,"unknown_jobs_member":1},` +
+		`"jobs":{"max_background_processes":4,"unknown_jobs_member":1},` +
 		`"compaction":{"model":"prov/m2","prompt":"baseline summary"}}`
 }
 
@@ -77,7 +76,7 @@ func TestBaselineSettingsDriveToolsJobsAndCompaction(t *testing.T) {
 	}, backgroundCall)
 	testassert.Require(t, outcome.Result.Status == model.ResultSuccess, "background start = %+v, want success", outcome.Result)
 	testassert.Require(t, len(jobsInst.started) == 1, "jobs starts = %d, want one", len(jobsInst.started))
-	testassert.Equal(t, compactJSON(t, jobsInst.started[0].Config), `{"max_output_bytes":1024,"unknown_jobs_member":1}`)
+	testassert.Equal(t, compactJSON(t, jobsInst.started[0].Config), `{"max_background_processes":4,"unknown_jobs_member":1}`)
 
 	// The compact capture consumes the top-level compaction section.
 	selection := compactPrepSelection(t, captured, "solo")
@@ -237,14 +236,14 @@ func TestBaselineCapturesStayFrozenAcrossSettingsPublication(t *testing.T) {
 	oldRead := read(t, oldInvocation)
 	testassert.Require(t, strings.Contains(oldRead, "(Showing lines 1-77 of 120."), "old read = %q, want the captured 77-line window", oldRead)
 	oldJob := startBackgroundForTest(t, oldInvocation)
-	testassert.Equal(t, compactJSON(t, oldJob.Config), `{"max_output_bytes":1024,"unknown_jobs_member":1}`)
+	testassert.Equal(t, compactJSON(t, oldJob.Config), `{"max_background_processes":4,"unknown_jobs_member":1}`)
 	oldSelection := compactPrepSelection(t, oldCaptured, "solo")
 	oldCompact := prepareCompactSelection(t, prep, oldSelection)
 	testassert.Require(t, oldCompact.Compact.Model.String() == "prov/m2" && oldCompact.Compact.SystemPrompt == "baseline summary", "old compact = %+v, want the retained revision", oldCompact.Compact)
 
 	settings := projectSettings(oldCaptured.snapshot)
 	settings.Tools = json.RawMessage(`{"read_max_lines":88}`)
-	settings.Jobs = json.RawMessage(`{"max_output_bytes":2048}`)
+	settings.Jobs = json.RawMessage(`{"max_background_processes":7}`)
 	settings.Compaction = json.RawMessage(`{"model":"prov/m","prompt":"fresh prompt"}`)
 	{
 		_, err := svc.mutate(context.Background(), editSettings(settings))
@@ -256,14 +255,14 @@ func TestBaselineCapturesStayFrozenAcrossSettingsPublication(t *testing.T) {
 	freshRead := read(t, freshInvocation)
 	testassert.Require(t, strings.Contains(freshRead, "(Showing lines 1-88 of 120."), "fresh read = %q, want the new 88-line window", freshRead)
 	freshJob := startBackgroundForTest(t, freshInvocation)
-	testassert.Equal(t, compactJSON(t, freshJob.Config), `{"max_output_bytes":2048}`)
+	testassert.Equal(t, compactJSON(t, freshJob.Config), `{"max_background_processes":7}`)
 	freshCompact := prepareCompactCapture(t, prep, freshCaptured)
 	testassert.Require(t, freshCompact.Compact.Model.String() == "prov/m" && freshCompact.Compact.SystemPrompt == "fresh prompt", "fresh compact = %+v, want the newly published revision", freshCompact.Compact)
 
 	// The frozen capture still consumes the old values after publication.
 	againOld := read(t, oldInvocation)
 	testassert.Require(t, strings.Contains(againOld, "(Showing lines 1-77 of 120."), "retained read after publication = %q, want the old window", againOld)
-	testassert.Equal(t, compactJSON(t, startBackgroundForTest(t, oldInvocation).Config), `{"max_output_bytes":1024,"unknown_jobs_member":1}`)
+	testassert.Equal(t, compactJSON(t, startBackgroundForTest(t, oldInvocation).Config), `{"max_background_processes":4,"unknown_jobs_member":1}`)
 	againOldCompact := prepareCompactSelection(t, prep, oldSelection)
 	testassert.Require(t, againOldCompact.Compact.Model.String() == "prov/m2" && againOldCompact.Compact.SystemPrompt == "baseline summary", "retained compact after publication = %+v, want the old revision", againOldCompact.Compact)
 }
@@ -293,24 +292,6 @@ func TestBaselinePartialObjectSettingsUseAbsentDefaults(t *testing.T) {
 	testassert.NoError(t, err)
 	readResult := readTool(context.Background(), ToolContext{Workspace: ws, Invocation: invocation}, call)
 	testassert.Require(t, readResult.Result.Status == model.ResultSuccess && strings.Contains(readResult.Result.Content, "(Showing lines 1-500 of 502."), "read result = %+v", readResult.Result)
-
-	// The real jobs manager consumes the forwarded object and applies its own
-	// absent-member max_output_bytes default.
-	manager := jobs.New(t.TempDir())
-	t.Cleanup(func() { _ = manager.Close() })
-	jobID, err := manager.Reserve()
-	testassert.NoError(t, err)
-	exited := make(chan jobs.ExitResult, 1)
-	testassert.NoError(t, manager.Start(jobs.StartRequest{
-		JobID: jobID, SessionID: testSessionID, Workspace: sh.dataDir, Command: "printf ok", Env: []string{},
-		Config: invocation.jobsSettings(), OnExit: func(result jobs.ExitResult) { exited <- result },
-	}))
-	select {
-	case result := <-exited:
-		testassert.Equal(t, result.MaxOutputBytes, 15360)
-	case <-time.After(15 * time.Second):
-		t.Fatal("the omitted-max-output job never exited")
-	}
 
 	compact := prepareCompactCapture(t, prep, fresh)
 	testassert.Require(t, compact.Compact.Model.String() == "prov/m2" && compact.Compact.SystemPrompt == prompt.DefaultSummarizerPrompt, "omitted compaction prompt capture = %+v, want the builtin default", compact.Compact)
