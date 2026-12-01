@@ -213,9 +213,13 @@ func outputSuffix(output string) string {
 	return " Its output up to that point:\n" + output
 }
 
-// terminateCommand terminates the command's process group: SIGTERM, a 500 ms
-// grace period, then SIGKILL. It reports whether the SIGTERM was delivered — a
-// failed delivery (ESRCH) proves the process group was already gone.
+// terminateCommand terminates the command's process group: SIGTERM, then the
+// leader's reaping or a 500 ms grace, whichever comes first, then SIGKILL to
+// the group. The final SIGKILL always runs once SIGTERM was delivered, so a
+// TERM-ignoring member cannot outlive a leader that died early on TERM; an
+// ESRCH result means nothing remains. It reports whether the SIGTERM was
+// delivered — a failed delivery (ESRCH) proves the process group was already
+// gone.
 func terminateCommand(cmd *exec.Cmd, done <-chan struct{}) bool {
 	if cmd.Process == nil {
 		return false
@@ -226,7 +230,7 @@ func terminateCommand(cmd *exec.Cmd, done <-chan struct{}) bool {
 	select {
 	case <-done:
 	case <-time.After(500 * time.Millisecond):
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	}
+	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	return true
 }
