@@ -1702,6 +1702,7 @@ func TestPublicListSessionsRowOwnership(t *testing.T) {
 		}
 		<-script.arrived
 		awaitTerminal(t, f.h, session, "op-1")
+		awaitQuiet(t, f.h, session) // the retiring run's drain publications land before the archive's quiescence check
 		{
 			_, err := f.h.ArchiveSession(ctx, session)
 			testassert.NoError(t, err)

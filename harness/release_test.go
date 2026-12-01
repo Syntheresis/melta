@@ -561,8 +561,9 @@ func TestAdoptedReservationReleasesOnceAfterClose(t *testing.T) {
 				}, nil
 			},
 			Release: func() error {
+				err := counters.release()
 				events <- "release"
-				return counters.release()
+				return err
 			},
 		}
 		h, cancel := releasingHarness(t, freshSessionStore(t), prepared)
