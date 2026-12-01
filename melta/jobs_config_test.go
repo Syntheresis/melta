@@ -28,9 +28,9 @@ func jobsComposedDoc(roots string) string {
 // generation sequence.
 func TestComposedJobsSettingsPublication(t *testing.T) {
 	ctx := context.Background()
-	accept := jobsComposedDoc(`"tools":{},"jobs":{"max_background_processes":5,"unknown_member":1,"max_output_bytes":null}`)
-	violation := jobsComposedDoc(`"tools":{},"jobs":{"max_output_bytes":1023}`)
-	badType := jobsComposedDoc(`"tools":{},"jobs":{"max_output_bytes":"many"}`)
+	accept := jobsComposedDoc(`"tools":{},"jobs":{"max_background_processes":5,"unknown_member":1}`)
+	violation := jobsComposedDoc(`"tools":{},"jobs":{"max_background_processes":0}`)
+	badType := jobsComposedDoc(`"tools":{},"jobs":{"max_background_processes":"many"}`)
 	nullSection := jobsComposedDoc(`"tools":{},"jobs":null`)
 
 	e := newComposeEnv(t)
@@ -46,7 +46,7 @@ func TestComposedJobsSettingsPublication(t *testing.T) {
 	if _, err := r.Reload(ctx, testCaller(r)); err == nil || !errors.Is(err, ErrConfiguration) {
 		_ = r.Close(ctx)
 		t.Fatalf("Reload with an out-of-range jobs limit = %v, want a complete publication failure", err)
-	} else if !strings.Contains(err.Error(), "jobs: max_output_bytes must be between 1024 and 1048576") {
+	} else if !strings.Contains(err.Error(), "jobs: max_background_processes must be between 1 and 50") {
 		_ = r.Close(ctx)
 		t.Fatalf("Reload range failure error = %v, want the jobs range text preserved", err)
 	}

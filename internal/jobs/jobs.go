@@ -1,87 +1,46 @@
 // Package jobs is the background-jobs service the Runtime owner constructs
 // directly: reservation-native job identities, per-Session attribution over
-// real background processes, bounded output capture under the session artifact
-// tree, per-Session limits, and kill escalation with a total StopJob over
-// every state. It carries no composition-plugin authority: the owner supplies
-// the data root, consumes the Jobs contract for tool-facing calls, and hands
-// the same instance to the Harness as the job-stop seam.
+// real background processes, per-Session limits, and a total StopJob over
+// every state. It carries no composition-plugin authority: the owner consumes
+// the Jobs contract for tool-facing calls and hands the same instance to the
+// Harness as the job-stop seam.
 package jobs
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"os/exec"
-	"path/filepath"
-	"sort"
 	"sync"
-	"syscall"
-	"time"
 
 	"github.com/Syntheresis/melta/harness"
 	"github.com/Syntheresis/melta/internal/cmdoutput"
+	"github.com/Syntheresis/melta/internal/tool"
 )
-
-// Exit reasons: first reason wins, recorded by whichever of the timeout or
-// kill paths gets there before the exit goroutine settles the real result.
-const (
-	reasonCompleted = "completed"
-	reasonError     = "error"
-	reasonTimeout   = "timeout"
-	reasonKilled    = "killed"
-)
-
-// jobState is the record lifecycle: reserved -> running -> exited; an exited
-// record is removed after the callback and cleanup. There is no aborted
-// state: a reservation is removed, not transitioned.
-type jobState string
-
-const (
-	stateReserved jobState = "reserved"
-	stateRunning  jobState = "running"
-	stateExited   jobState = "exited"
-)
-
-// ExitResult is one job's terminal outcome delivered to the caller's OnExit
-// callback: the identity, the first-wins reason, the exit code, the bounded
-// formatted output, and this job's captured max_output_bytes setting, which
-// also bounds the composed completion.
-type ExitResult struct {
-	ID, Command, Reason string
-	ExitCode            int
-	Output              string
-	MaxOutputBytes      int
-}
 
 // StartRequest is one reserved job's launch input. Config is the opaque
 // top-level jobs section the caller forwards; Env is the exact child
-// environment; TimeoutSec 0 means no timeout; OnChange is the capture callback.
+// environment; TimeoutSec 0 means no timeout; Capture is the caller's bounded
+// capture, closed by the job after its callback; OnExit receives the sh
+// leader's process ID and the command's terminal text.
 type StartRequest struct {
 	JobID, SessionID, Workspace, Command string
 	TimeoutSec                           int
 	Env                                  []string
 	Config                               json.RawMessage
-	OnExit                               func(ExitResult)
-	OnChange                             func()
+	Capture                              *cmdoutput.Capture
+	OnExit                               func(pid int, text string)
 }
 
-// Jobs is the capability contract: a reservation-native identity mint,
-// per-Session start/read/preview/kill/list/live over background processes, and
-// Abort's reservation release. The concrete Manager's StopJob is the Harness
-// job-stop seam.
+// Jobs is the capability contract: a reservation-native identity mint, a
+// reservation release, and the start of a reserved background process.
 type Jobs interface {
-	Reserve() (string, error)     // mint an 8-hex job ID (crypto/rand, the newProcessID shape) and register it reserved
-	Abort(jobID string)           // resolve a reservation that will not start; idempotent
-	Start(req StartRequest) error // start the reserved job; only its timeout or an explicit stop ends the process
-	Read(sessionID, jobID string) (string, error)
-	Preview(sessionID, jobID string) string // owned record's capture tail; empty for every identity Read rejects
-	Kill(sessionID, jobID string) error
-	List(sessionID string) string
-	Live(sessionID string) []string // the session's running job IDs, sorted
+	Reserve() (string, error)                                 // mint an 8-hex job ID (crypto/rand, the newProcessID shape) and register it reserved
+	Abort(jobID string)                                       // resolve a reservation that will not start; idempotent
+	Start(ctx context.Context, req StartRequest) (int, error) // start the reserved job; returns the sh leader's PID
 }
 
 // settings is the service's private configuration, decoded with json.Unmarshal
@@ -90,12 +49,10 @@ type Jobs interface {
 // range-checked against the retained bounds.
 type settings struct {
 	MaxBackgroundProcesses int `json:"max_background_processes"`
-	MaxOutputBytes         int `json:"max_output_bytes"`
-	ReadLineMaxChars       int `json:"read_line_max_chars"`
 }
 
 func defaultSettings() settings {
-	return settings{MaxBackgroundProcesses: 10, MaxOutputBytes: 15360, ReadLineMaxChars: 5000}
+	return settings{MaxBackgroundProcesses: 10}
 }
 
 // decodeSettings decodes one supplied top-level jobs section on top of the
@@ -107,13 +64,8 @@ func decodeSettings(raw json.RawMessage) (settings, error) {
 			return settings{}, fmt.Errorf("jobs: invalid settings: %w", err)
 		}
 	}
-	switch {
-	case s.MaxBackgroundProcesses < 1 || s.MaxBackgroundProcesses > 50:
+	if s.MaxBackgroundProcesses < 1 || s.MaxBackgroundProcesses > 50 {
 		return settings{}, errors.New("jobs: max_background_processes must be between 1 and 50")
-	case s.MaxOutputBytes < 1024 || s.MaxOutputBytes > 1048576:
-		return settings{}, errors.New("jobs: max_output_bytes must be between 1024 and 1048576")
-	case s.ReadLineMaxChars < 100 || s.ReadLineMaxChars > 100000:
-		return settings{}, errors.New("jobs: read_line_max_chars must be between 100 and 100000")
 	}
 	return s, nil
 }
@@ -125,78 +77,33 @@ func ValidateSettings(raw json.RawMessage) error {
 	return err
 }
 
-// Manager is one constructed jobs service: the owner data root, the job map,
-// the closed flag, and the work group covering every exit/timeout goroutine
-// (and therefore every admitted callback and all capture/record cleanup).
+// Manager is one constructed jobs service: the manager mutex guards the record
+// map and every record, the closed flag, and the work group covering every
+// wait goroutine (and therefore every admitted callback and all capture
+// cleanup).
 type Manager struct {
-	mu      sync.Mutex
-	jobs    map[string]*jobRecord
-	closed  bool
-	wg      sync.WaitGroup
-	dataDir string
+	mu     sync.Mutex
+	jobs   map[string]*jobRecord
+	closed bool
+	wg     sync.WaitGroup
 }
 
 var _ Jobs = (*Manager)(nil)
 var _ harness.JobStopper = (*Manager)(nil)
 
-// New constructs one Manager rooted at the owner data directory the session
-// output directories derive from. Close is the service disposal.
-func New(dataDir string) *Manager {
-	return &Manager{jobs: make(map[string]*jobRecord), dataDir: dataDir}
+// New constructs one Manager.
+func New() *Manager {
+	return &Manager{jobs: make(map[string]*jobRecord)}
 }
 
-// jobRecord is one job's state. Immutable fields (id, command, capture,
-// onExit, session identity, process handle, captured settings, and the done
-// channel created when the reservation becomes running) are written once
-// before any reader can observe them; the lifecycle fields are guarded by the
-// record's own mutex so the exit and timeout goroutines settle them without
-// the capability mutex. The map of records, the closed flag, and the work
-// group are guarded by the capability mutex; the lock order is always
-// capability mutex then record mutex.
+// jobRecord is one map record: a session identity, its cancel function and its
+// reaped notification. A reservation is a record whose cancel and done are
+// nil. Every field is guarded by the manager mutex.
 type jobRecord struct {
-	id   string
-	done chan struct{} // created when the reservation becomes running; closed when the process is reaped, before the callback
-
-	mu        sync.Mutex
-	state     jobState
 	sessionID string
-	command   string
-	startedAt time.Time
-	cmd       *exec.Cmd
-	capture   *cmdoutput.Capture
-	onExit    func(ExitResult)
-	maxBytes  int
-	exitCode  int
-	reason    string
+	cancel    context.CancelFunc
+	done      chan struct{}
 }
-
-// markReason records the first terminal reason; it fails once the process has
-// settled or an earlier reason won.
-func (r *jobRecord) markReason(reason string) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.state == stateExited || r.reason != "" {
-		return false
-	}
-	r.reason = reason
-	return true
-}
-
-// claimKilledLocked claims the killed reason for a record still observed as
-// running; the caller holds r.mu (and the capability mutex), so a concurrent
-// reap cannot record its own reason first — first-reason-wins resolves to
-// killed.
-func (r *jobRecord) claimKilledLocked() {
-	if r.state != stateExited && r.reason == "" {
-		r.reason = reasonKilled
-	}
-}
-
-// waitCommand is the one cmd.Wait seam for background jobs: the Wait-returned
-// point of every job's exit goroutine routes through it, so tests drive the
-// reaping boundary deterministically. It is nil-free in production and simply
-// delegates to cmd.Wait.
-var waitCommand = func(cmd *exec.Cmd) error { return cmd.Wait() }
 
 // Reserve mints an 8-hex job identity and registers it reserved.
 func (j *Manager) Reserve() (string, error) {
@@ -209,23 +116,16 @@ func (j *Manager) Reserve() (string, error) {
 	if j.closed {
 		return "", fmt.Errorf("process: manager is closed")
 	}
-	j.jobs[id] = &jobRecord{id: id, state: stateReserved}
+	j.jobs[id] = &jobRecord{}
 	return id, nil
 }
 
 // Abort removes a reservation that will not start; it is idempotent and a
-// no-op over running, exited, or absent records.
+// no-op over running or absent records.
 func (j *Manager) Abort(jobID string) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	rec, ok := j.jobs[jobID]
-	if !ok {
-		return
-	}
-	rec.mu.Lock()
-	reserved := rec.state == stateReserved
-	rec.mu.Unlock()
-	if reserved {
+	if rec, ok := j.jobs[jobID]; ok && rec.cancel == nil {
 		delete(j.jobs, jobID)
 	}
 }
@@ -233,261 +133,84 @@ func (j *Manager) Abort(jobID string) {
 // Start consumes the identified reservation on every result: a successful
 // spawn changes it to running, and every error — config, limit, spawn, or a
 // non-reserved identity failing the retained unknown-ID check — removes only
-// the identified reserved record when it is one. The capability mutex spans
-// the closed, reserved-record, config, and limit checks through cmd.Start and
-// the running registration, so a child is either registered before a close or
-// never starts after it. The process is not cancellable through its start: only
-// its timeout or an explicit stop ends it.
-func (j *Manager) Start(req StartRequest) error {
+// the identified reserved record when it is one. The manager mutex spans the
+// closed, reserved-record, config, and limit checks through the spawn and the
+// running registration, so a child is either registered before a close or
+// never starts after it. The job is not cancellable through its start: only its
+// timeout or an explicit stop ends it.
+func (j *Manager) Start(ctx context.Context, req StartRequest) (int, error) {
 	j.mu.Lock()
 	if j.closed {
 		j.mu.Unlock()
-		return fmt.Errorf("process: manager is closed")
+		return 0, fmt.Errorf("process: manager is closed")
 	}
 	rec, ok := j.jobs[req.JobID]
-	if !ok {
+	if !ok || rec.cancel != nil {
 		j.mu.Unlock()
-		return fmt.Errorf("process: no process with ID %q", req.JobID)
-	}
-	rec.mu.Lock()
-	reserved := rec.state == stateReserved
-	rec.mu.Unlock()
-	if !reserved {
-		j.mu.Unlock()
-		return fmt.Errorf("process: no process with ID %q", req.JobID)
+		return 0, fmt.Errorf("process: no process with ID %q", req.JobID)
 	}
 	s, err := decodeSettings(req.Config)
 	if err != nil {
 		delete(j.jobs, req.JobID)
 		j.mu.Unlock()
-		return err
+		return 0, err
 	}
 	running := 0
 	for _, other := range j.jobs {
-		other.mu.Lock()
-		if other.state == stateRunning && other.sessionID == req.SessionID {
+		if other.sessionID == req.SessionID {
 			running++
 		}
-		other.mu.Unlock()
 	}
 	if running >= s.MaxBackgroundProcesses {
 		delete(j.jobs, req.JobID)
 		j.mu.Unlock()
-		return fmt.Errorf("process: background process limit reached (%d/%d). Kill existing processes or wait for them to exit", running, s.MaxBackgroundProcesses)
+		return 0, fmt.Errorf("process: background process limit reached (%d/%d). Kill existing processes or wait for them to exit", running, s.MaxBackgroundProcesses)
 	}
-	cmd := exec.Command("sh", "-c", req.Command)
-	cmd.Dir = req.Workspace
-	cmd.Env = req.Env
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	capture := cmdoutput.NewCapture(cmdoutput.Options{
-		Directory:    filepath.Join(j.dataDir, "code", req.SessionID, "output"),
-		SpillPrefix:  "proc_output_",
-		MaxBytes:     s.MaxOutputBytes,
-		MaxLineChars: s.ReadLineMaxChars,
-		OnChange:     req.OnChange,
-	})
-	cmd.Stdout = capture.Stdout()
-	cmd.Stderr = capture.Stderr()
-	if err := cmd.Start(); err != nil {
+	command, err := tool.StartCommand(ctx, req.Command, req.Workspace, req.Env, req.Capture)
+	if err != nil {
 		delete(j.jobs, req.JobID)
-		capture.Close()
 		j.mu.Unlock()
-		return err
+		return 0, err
 	}
-	rec.mu.Lock()
-	rec.state = stateRunning
+	pid := command.PID()
+	waitCtx, cancel := context.WithCancel(context.Background())
 	rec.sessionID = req.SessionID
-	rec.command = req.Command
-	rec.startedAt = time.Now()
-	rec.cmd = cmd
-	rec.capture = capture
-	rec.onExit = req.OnExit
-	rec.maxBytes = s.MaxOutputBytes
+	rec.cancel = cancel
 	rec.done = make(chan struct{})
-	rec.mu.Unlock()
-	// Every exit/timeout goroutine is added to the work group under the
-	// capability mutex before it can start, so Close's mark-then-wait cannot
-	// race an Add.
+	// Every wait goroutine is added to the work group under the manager mutex
+	// before it can start, so Close's mark-then-wait cannot race an Add.
 	j.wg.Add(1)
-	if req.TimeoutSec > 0 {
-		j.wg.Add(1)
-	}
 	j.mu.Unlock()
 
-	go j.exitLoop(rec, cmd, capture)
-	if req.TimeoutSec > 0 {
-		go j.timeoutLoop(rec, cmd, req.TimeoutSec)
-	}
-	return nil
+	go j.waitJob(req.JobID, rec, command, waitCtx, req.TimeoutSec, pid, req.Capture, req.OnExit)
+	return pid, nil
 }
 
-// exitLoop waits for the process through the wait seam, settles the exit code
-// and the first-wins reason, closes the reaped notification before the
-// callback, admits a non-nil OnExit only while the instance is not closed,
-// invokes it outside the capability mutex with the formatted output, then
-// removes the record and closes the capture before the work-group Done. Nil
-// callbacks skip invocation but not cleanup.
-func (j *Manager) exitLoop(rec *jobRecord, cmd *exec.Cmd, capture *cmdoutput.Capture) {
+// waitJob waits for the process, removes the record and closes its done
+// channel under the manager mutex when it is reaped, then, outside the lock,
+// renders and delivers the callback when admitted and closes the capture. A
+// shutdown-suppressed callback renders nothing, so it leaves no visible spill.
+func (j *Manager) waitJob(jobID string, rec *jobRecord, command *tool.Command, ctx context.Context, timeoutSec, pid int, capture *cmdoutput.Capture, onExit func(int, string)) {
 	defer j.wg.Done()
-	waitErr := waitCommand(cmd)
+	result := command.Wait(ctx, timeoutSec)
 
-	rec.mu.Lock()
-	rec.state = stateExited
-	code := 0
-	if waitErr != nil {
-		if exitErr, ok := waitErr.(*exec.ExitError); ok {
-			code = exitErr.ExitCode()
-		} else {
-			code = -1
-		}
+	j.mu.Lock()
+	if j.jobs[jobID] == rec {
+		delete(j.jobs, jobID)
 	}
-	rec.exitCode = code
-	if rec.reason == "" {
-		if waitErr != nil {
-			rec.reason = reasonError
-		} else {
-			rec.reason = reasonCompleted
-		}
-	}
-	reason := rec.reason
-	rec.mu.Unlock()
-
-	// The child is reaped: unblock StopJob/Close/Kill before the callback, so
-	// reaping never waits on a callback.
 	close(rec.done)
-
-	j.mu.Lock()
-	admit := rec.onExit != nil && !j.closed
+	admit := onExit != nil && !j.closed
 	j.mu.Unlock()
+
 	if admit {
-		rec.onExit(ExitResult{
-			ID:             rec.id,
-			Command:        rec.command,
-			Reason:         reason,
-			ExitCode:       code,
-			Output:         capture.Format(),
-			MaxOutputBytes: rec.maxBytes,
-		})
+		onExit(pid, result.Text())
 	}
-
-	j.mu.Lock()
-	if j.jobs[rec.id] == rec {
-		delete(j.jobs, rec.id)
-	}
-	j.mu.Unlock()
 	capture.Close()
 }
 
-// timeoutLoop retains the timer/SIGTERM/500ms/SIGKILL escalation: once the
-// timer fires and the first-reason claim succeeds, the process group is
-// converged; the exit goroutine's reaped notification ends the wait.
-func (j *Manager) timeoutLoop(rec *jobRecord, cmd *exec.Cmd, timeoutSec int) {
-	defer j.wg.Done()
-	timer := time.NewTimer(time.Duration(timeoutSec) * time.Second)
-	defer timer.Stop()
-	select {
-	case <-rec.done:
-	case <-timer.C:
-		if rec.markReason(reasonTimeout) {
-			terminateProcessGroup(cmd.Process.Pid)
-			select {
-			case <-rec.done:
-			case <-time.After(500 * time.Millisecond):
-				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-			}
-		}
-	}
-}
-
-// ownedCapture returns the owned running-or-exited record's capture; every
-// absent, reserved, or foreign identity is the one unknown-ID error.
-func (j *Manager) ownedCapture(sessionID, jobID string) (*cmdoutput.Capture, error) {
-	j.mu.Lock()
-	rec, ok := j.jobs[jobID]
-	j.mu.Unlock()
-	if !ok {
-		return nil, fmt.Errorf("process: no process with ID %q", jobID)
-	}
-	rec.mu.Lock()
-	defer rec.mu.Unlock()
-	if rec.state == stateReserved || rec.sessionID != sessionID {
-		return nil, fmt.Errorf("process: no process with ID %q", jobID)
-	}
-	return rec.capture, nil
-}
-
-// Read returns the owned record's retained output text: a silent capture's
-// placeholder or its bounded format.
-func (j *Manager) Read(sessionID, jobID string) (string, error) {
-	capture, err := j.ownedCapture(sessionID, jobID)
-	if err != nil {
-		return "", err
-	}
-	if capture.Len() == 0 {
-		return "(No output yet)", nil
-	}
-	return capture.Format(), nil
-}
-
-// Preview returns the owned record's capture tail, never the read placeholder,
-// and empty for every identity Read rejects.
-func (j *Manager) Preview(sessionID, jobID string) string {
-	capture, err := j.ownedCapture(sessionID, jobID)
-	if err != nil {
-		return ""
-	}
-	return capture.Preview()
-}
-
-// Kill is the user-facing termination: absent, foreign, or still-reserved
-// identities report the retained unknown-ID error, an exited record returns
-// nil (termination, not reaping, is Kill's contract), and a running job gets
-// the group SIGTERM/500ms/SIGKILL escalation with the legacy 5-second
-// diagnose-and-abandon outcome returning nil.
-func (j *Manager) Kill(sessionID, jobID string) error {
-	j.mu.Lock()
-	rec, ok := j.jobs[jobID]
-	j.mu.Unlock()
-	if !ok {
-		return fmt.Errorf("process: no process with ID %q", jobID)
-	}
-	rec.mu.Lock()
-	switch {
-	case rec.state == stateReserved || rec.sessionID != sessionID:
-		rec.mu.Unlock()
-		return fmt.Errorf("process: no process with ID %q", jobID)
-	case rec.state == stateExited:
-		rec.mu.Unlock()
-		return nil
-	}
-	pid := rec.cmd.Process.Pid
-	rec.mu.Unlock()
-
-	rec.markReason(reasonKilled)
-	terminateProcessGroup(pid)
-	select {
-	case <-rec.done:
-	case <-time.After(500 * time.Millisecond):
-		_ = syscall.Kill(-pid, syscall.SIGKILL)
-		select {
-		case <-rec.done:
-		case <-time.After(5 * time.Second):
-			// An unreapable child after SIGKILL is diagnosed and abandoned
-			// rather than blocking the caller indefinitely.
-			fmt.Fprintf(os.Stderr, "melta: process %s not reaped within 5s after SIGKILL\n", jobID)
-		}
-	}
-	return nil
-}
-
-// StopJob is the Harness job-stop seam and the capability's total stop: a
-// reservation is removed and returns; a running job has the killed reason
-// claimed and its pid/reaped channel captured while the capability mutex is
-// still held — so a concurrent reap cannot record completed/error first —
-// then converges through the same unbounded reaping path outside every mutex
-// (Start and StopJob stay serialized), returning once the child is reaped;
-// the ordinary exit callback then delivers the stopped result. Exited,
-// absent, or foreign identities return.
+// StopJob is the Harness job-stop seam: a reservation is removed; a running
+// job is cancelled and waited on until it is reaped; an absent identity,
+// which covers a reaped job, returns.
 func (j *Manager) StopJob(sessionID, jobID string) {
 	j.mu.Lock()
 	rec, ok := j.jobs[jobID]
@@ -495,132 +218,42 @@ func (j *Manager) StopJob(sessionID, jobID string) {
 		j.mu.Unlock()
 		return
 	}
-	rec.mu.Lock()
-	state, session := rec.state, rec.sessionID
-	if state == stateReserved {
-		rec.mu.Unlock()
+	if rec.cancel == nil {
 		delete(j.jobs, jobID)
 		j.mu.Unlock()
 		return
 	}
-	if state == stateExited || session != sessionID {
-		rec.mu.Unlock()
+	if rec.sessionID != sessionID {
 		j.mu.Unlock()
 		return
 	}
-	rec.claimKilledLocked()
-	pid := rec.cmd.Process.Pid
-	done := rec.done
-	rec.mu.Unlock()
+	cancel, done := rec.cancel, rec.done
 	j.mu.Unlock()
 
-	reapGroup(pid, done)
-}
-
-// reapGroup performs the unbounded group convergence — SIGTERM, 500ms,
-// SIGKILL, then the reaping wait with no second timeout — outside every
-// mutex. The killed-reason claim already happened under the capability
-// mutex.
-func reapGroup(pid int, done <-chan struct{}) {
-	terminateProcessGroup(pid)
-	select {
-	case <-done:
-	case <-time.After(500 * time.Millisecond):
-		_ = syscall.Kill(-pid, syscall.SIGKILL)
-	}
+	cancel()
 	<-done
 }
 
-// List returns one line per started record of the session (reservations are
-// invisible; unspecified order), with the retained running and exited suffix
-// formats, the trailing newline stripped, and the retained empty text.
-func (j *Manager) List(sessionID string) string {
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	var result string
-	for _, rec := range j.jobs {
-		rec.mu.Lock()
-		if rec.state == stateReserved || rec.sessionID != sessionID {
-			rec.mu.Unlock()
-			continue
-		}
-		dur := time.Since(rec.startedAt).Round(time.Second)
-		status := ""
-		if rec.state == stateExited {
-			status = fmt.Sprintf(" (exited with code %d)", rec.exitCode)
-		}
-		id, command := rec.id, rec.command
-		rec.mu.Unlock()
-		result += fmt.Sprintf("%s  %s  (running for %s%s)\n", id, command, dur, status)
-	}
-	if len(result) > 0 && result[len(result)-1] == '\n' {
-		result = result[:len(result)-1]
-	}
-	if result == "" {
-		return "No background processes."
-	}
-	return result
-}
-
-// Live returns the session's running job IDs, sorted; reservations and exited
-// records are excluded.
-func (j *Manager) Live(sessionID string) []string {
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	ids := make([]string, 0, len(j.jobs))
-	for _, rec := range j.jobs {
-		rec.mu.Lock()
-		if rec.state == stateRunning && rec.sessionID == sessionID {
-			ids = append(ids, rec.id)
-		}
-		rec.mu.Unlock()
-	}
-	sort.Strings(ids)
-	return ids
-}
-
-// Close marks the instance closed under the capability mutex — new
-// reservations and starts fail the retained closed error, callbacks not yet
-// admitted are suppressed, and no further goroutine can be added — claiming
-// the killed reason and capturing the pid/reaped channel of every running
-// job in the same hold, then, outside the mutex, converging each through the
-// unbounded reaping path, waiting for the instance work group (admitted
-// callbacks, timeout goroutines, and all capture/record cleanup included),
-// and finally removing the leftover reservations. Callbacks execute outside
-// the mutex.
+// Close takes the manager mutex once, marks the instance closed, deletes the
+// reservations and collects the running records' cancels, then unlocks and
+// waits for reaping, callbacks and capture cleanup.
 func (j *Manager) Close() error {
-	type runningJob struct {
-		pid  int
-		done <-chan struct{}
-	}
 	j.mu.Lock()
 	j.closed = true
-	running := make([]runningJob, 0, len(j.jobs))
-	for _, rec := range j.jobs {
-		rec.mu.Lock()
-		if rec.state == stateRunning {
-			rec.claimKilledLocked()
-			running = append(running, runningJob{pid: rec.cmd.Process.Pid, done: rec.done})
+	cancels := make([]context.CancelFunc, 0, len(j.jobs))
+	for id, rec := range j.jobs {
+		if rec.cancel == nil {
+			delete(j.jobs, id)
+			continue
 		}
-		rec.mu.Unlock()
+		cancels = append(cancels, rec.cancel)
 	}
 	j.mu.Unlock()
 
-	for _, job := range running {
-		reapGroup(job.pid, job.done)
+	for _, cancel := range cancels {
+		cancel()
 	}
 	j.wg.Wait()
-
-	j.mu.Lock()
-	for id, rec := range j.jobs {
-		rec.mu.Lock()
-		reserved := rec.state == stateReserved
-		rec.mu.Unlock()
-		if reserved {
-			delete(j.jobs, id)
-		}
-	}
-	j.mu.Unlock()
 	return nil
 }
 
@@ -630,8 +263,4 @@ func newJobID() (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(b[:]), nil
-}
-
-func terminateProcessGroup(pid int) {
-	_ = syscall.Kill(-pid, syscall.SIGTERM)
 }

@@ -55,12 +55,12 @@ func readOnlyCallScript(arguments string) func(context.Context, string) []string
 // exit so a production owner's background member settles and Close joins.
 type exitingJobs struct{ *fakeJobs }
 
-func (j *exitingJobs) Start(req jobs.StartRequest) error {
-	err := j.fakeJobs.Start(req)
+func (j *exitingJobs) Start(ctx context.Context, req jobs.StartRequest) (int, error) {
+	pid, err := j.fakeJobs.Start(ctx, req)
 	if err == nil && req.OnExit != nil {
-		go req.OnExit(jobs.ExitResult{ID: req.JobID, Command: req.Command, ExitCode: 0})
+		go req.OnExit(pid, "")
 	}
-	return err
+	return pid, err
 }
 
 // TestReadOnlyProfileForegroundTimeoutIgnoresModelOverride proves the

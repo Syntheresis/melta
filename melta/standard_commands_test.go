@@ -2,11 +2,10 @@ package melta
 
 import (
 	"context"
-	"strings"
+	"errors"
 	"testing"
 
 	"github.com/Syntheresis/melta/harness"
-	"github.com/Syntheresis/melta/internal/cmdoutput"
 	"github.com/Syntheresis/melta/internal/testassert"
 	"github.com/Syntheresis/melta/model"
 )
@@ -27,8 +26,34 @@ func TestCancelledBackgroundStartAbortsReservation(t *testing.T) {
 	tc.Background = cancelledBackground{}
 	call := makeCall(t, "run_command", `{"command":"true","background":true}`)
 	got := run(ctx, tc, call)
-	testassert.Require(t, got.Result.Status == model.ResultInterrupted && got.Result.Content == "command cancelled", "outcome = %+v", got)
+	testassert.Require(t, got.Result.Status == model.ResultInterrupted && got.Result.Content == "The command was cancelled before it finished. It produced no output.", "outcome = %+v", got)
 	testassert.Require(t, len(jobs.aborted) == 1 && jobs.aborted[0] == "b0b0b0b0" && len(jobs.started) == 0, "jobs = %+v", jobs)
+}
+
+// TestStartClassificationUsesTheContextError pins the one start classification:
+// a start error is a cancellation only when it is the context's own error, and
+// any other failure stays a start failure even when the context is done.
+func TestStartClassificationUsesTheContextError(t *testing.T) {
+	t.Run("environment producer context error is cancellation", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		run := newStandardTools(t.TempDir(), &fakeJobs{}, newLiveToolOutput(newObservation()))["run_command"]
+		tc := callToolContext(t.TempDir())
+		tc.SubprocessEnv = func(context.Context) ([]string, error) { return nil, ctx.Err() }
+		tc.Background = scriptBackground{}
+		got := run(ctx, tc, makeCall(t, "run_command", `{"command":"true"}`))
+		testassert.Require(t, got.Result.Status == model.ResultInterrupted && got.Result.Content == "The command was cancelled before it finished. It produced no output.", "outcome = %+v, want the cancelled outcome", got)
+	})
+
+	t.Run("unrelated spawn error with a done context is a start failure", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		run := newStandardTools(t.TempDir(), &fakeJobs{startErr: errors.New("spawn boom")}, newLiveToolOutput(newObservation()))["run_command"]
+		tc := envCallContext(t, t.TempDir())
+		tc.Background = scriptBackground{}
+		got := run(ctx, tc, makeCall(t, "run_command", `{"command":"true","background":true}`))
+		testassert.Require(t, got.Result.Status == model.ResultError && got.Result.Content == "The command could not be started: spawn boom.", "outcome = %+v, want the start-failure outcome", got)
+	})
 }
 
 func TestRunCommandPreservesCommandText(t *testing.T) {
@@ -37,49 +62,7 @@ func TestRunCommandPreservesCommandText(t *testing.T) {
 	run := newStandardTools(t.TempDir(), jobs, newLiveToolOutput(newObservation()))["run_command"]
 	tc := envCallContext(t, t.TempDir())
 	tc.Background = scriptBackground{}
-	original := runForegroundCommandFn
-	t.Cleanup(func() { runForegroundCommandFn = original })
-	runForegroundCommandFn = func(_ context.Context, got, _ string, _ int, _ *cmdoutput.Capture, _ []string) (string, error) {
-		testassert.Equal(t, got, command)
-		return "ok", nil
-	}
-	foreground := makeCall(t, "run_command", `{"command":" \tprintf x; printf y"}`)
-	testassert.Equal(t, run(context.Background(), tc, foreground).Result.Status, model.ResultSuccess)
 	background := makeCall(t, "run_command", `{"command":" \tprintf x; printf y","background":true}`)
 	testassert.Equal(t, run(context.Background(), tc, background).Result.Status, model.ResultSuccess)
-	testassert.Require(t, len(jobs.started) == 1 && jobs.started[0].Command == command, "jobs = %+v", jobs.started)
-}
-
-// TestCommandOutcomeClassifiesByDeliveredCause pins the causal settlement of
-// the runner's settled ExitError shapes: the classification reads the
-// delivered cause carried on the error, never the context after the runner
-// has settled the real result. The seam cancels the context inside the seam
-// after the runner returns — the exact post-settlement window.
-func TestCommandOutcomeClassifiesByDeliveredCause(t *testing.T) {
-	orig := runForegroundCommandFn
-	defer func() { runForegroundCommandFn = orig }()
-
-	t.Run("external-signal death keeps its real result after the context cancels", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		runForegroundCommandFn = func(ctx context.Context, command, dir string, timeoutSec int, capture *cmdoutput.Capture, env []string) (string, error) {
-			result, err := orig(ctx, command, dir, timeoutSec, capture, env)
-			cancel()
-			return result, err
-		}
-		outcome := commandOutcome(ctx, "call-1", "kill -TERM $$", "", 0, cmdoutput.NewCapture(cmdoutput.Options{Directory: t.TempDir()}), nil)
-		testassert.Require(t, outcome.Result.Status == model.ResultError && outcome.Result.Content == "Error: Exit code -1\n", "result = (%v, %q), want the real signal-death result as an error", outcome.Result.Status, outcome.Result.Content)
-	})
-
-	t.Run("own timeout keeps its real result after the context cancels", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		runForegroundCommandFn = func(ctx context.Context, command, dir string, timeoutSec int, capture *cmdoutput.Capture, env []string) (string, error) {
-			result, err := orig(ctx, command, dir, timeoutSec, capture, env)
-			cancel()
-			return result, err
-		}
-		outcome := commandOutcome(ctx, "call-2", "sleep 5", "", 1, cmdoutput.NewCapture(cmdoutput.Options{Directory: t.TempDir()}), nil)
-		testassert.Require(t, outcome.Result.Status == model.ResultError && strings.HasPrefix(outcome.Result.Content, "Error: Exit code -1 (timeout)\n"), "result = (%v, %q), want the retained timeout text as an error", outcome.Result.Status, outcome.Result.Content)
-	})
+	testassert.Require(t, len(jobs.started) == 1 && jobs.started[0].Command == command, "jobs = %+v", jobs)
 }

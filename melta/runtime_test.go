@@ -163,7 +163,7 @@ func (e *ownerEnv) fixtureStoreFailure(err error) {
 // scripted service for every later open in the row.
 func (e *ownerEnv) fixtureJobs(service jobsService) {
 	previous := newJobs
-	newJobs = func(string) jobsService { return service }
+	newJobs = func() jobsService { return service }
 	e.t.Cleanup(func() { newJobs = previous })
 }
 

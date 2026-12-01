@@ -276,8 +276,8 @@ func checkTrackedGoFile(rel string, imports []string, std map[string]bool) []str
 				problems = append(problems, rel+": internal/storage imports "+imp+"; internal/storage may import only the standard library, "+harnessPkg+", and "+sqliteDriverPkg)
 			}
 		case "internal/jobs":
-			if imp != harnessPkg && imp != cmdoutputPkg && !std[imp] {
-				problems = append(problems, rel+": internal/jobs imports "+imp+"; the jobs service may import only the standard library, "+harnessPkg+", and "+cmdoutputPkg+" — the Runtime owner consumes it, never the other way round")
+			if imp != harnessPkg && imp != cmdoutputPkg && imp != toolPkg && !std[imp] {
+				problems = append(problems, rel+": internal/jobs imports "+imp+"; the jobs service may import only the standard library, "+harnessPkg+", "+cmdoutputPkg+", and "+toolPkg+" — the Runtime owner consumes it, never the other way round")
 			}
 		case "extensions/adaptation":
 			if imp != modelPkg && imp != promptPkg && imp != extensionPkg && imp != harnessPkg && imp != publicModule+"/extensions/adaptation/patch" && !std[imp] {
@@ -453,20 +453,20 @@ func TestDependencyRulesRejectNonStdlibDotlessImports(t *testing.T) {
 		}
 	}
 	// The jobs service declares the background process capability over the
-	// harness job contract and the internal/cmdoutput capture helper it
-	// composes; the runtime owner it serves, the legacy owner, the process
-	// manager, storage, the driver, the standard tools' helpers, and sibling
-	// plugins never enter it.
+	// harness job contract, the internal/tool runner it starts, and the
+	// internal/cmdoutput capture helper it composes; the runtime owner it
+	// serves, the legacy owner, the process manager, storage, the driver, and
+	// sibling plugins never enter it.
 	{
 		problems := checkTrackedGoFile("internal/jobs/x.go", []string{
 			"bytes", "context", "crypto/rand", "encoding/hex", "encoding/json", "fmt", "os", "os/exec",
 			"path/filepath", "sort", "strings", "sync", "syscall", "time",
-			publicModule + "/harness", publicModule + "/internal/cmdoutput",
+			publicModule + "/harness", publicModule + "/internal/cmdoutput", publicModule + "/internal/tool",
 		}, std)
 		testassert.Check(t, len(problems) == 0, "allowed internal/jobs imports flagged: %v", problems)
 	}
 	for _, imp := range []string{
-		publicModule + "/runtime", publicModule + "/internal/process", publicModule + "/internal/tool",
+		publicModule + "/runtime", publicModule + "/internal/process",
 		publicModule + "/internal/toolargs", publicModule + "/shellparse", publicModule + "/model",
 		publicModule + "/agent", publicModule + "/internal/agent", publicModule + "/internal/storage",
 		sqliteDriverPkg, publicModule + "/internal/plugins/sqlite", publicModule + "/internal/plugins",

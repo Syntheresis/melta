@@ -546,7 +546,7 @@ func TestCoordinatedHostsNativeWorkDepartureAndOwnerRepair(t *testing.T) {
 		if err != nil {
 			continue
 		}
-		if strings.Contains(completion.Content, "finished: completed, exit code 0.") && strings.HasSuffix(completion.Content, "Output:\nnative job done") {
+		if completion.Content == "native job done" {
 			jobCompleted = true
 		}
 	}

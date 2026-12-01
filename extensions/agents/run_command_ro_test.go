@@ -236,5 +236,6 @@ func TestReadOnlyRunCommandDescriptionMatchesEnforcement(t *testing.T) {
 	}
 	testassert.Check(t, strings.Contains(ReadOnlyRunCommandDescription, "branch/tag listing"), "read-only description does not advertise the branch/tag listing modes the allowlist accepts")
 	testassert.Check(t, !strings.Contains(ReadOnlyRunCommandDescription, "cd "), "read-only description suggests a cd command the allowlist rejects")
+	testassert.Check(t, strings.Contains(ReadOnlyRunCommandDescription, "It returns immediately with a process ID. You will be notified when it finishes."), "read-only description does not carry the background text without the deleted process sentence")
 	testassert.Check(t, !isReadOnlyCommand("cd /tmp && pwd"), "isReadOnlyCommand accepted a cd chain, so the description's removed suggestion was not unsupported")
 }

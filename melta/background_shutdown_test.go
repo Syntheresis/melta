@@ -46,18 +46,9 @@ func (s *stubStopper) StopJob(sessionID, jobID string) {
 // and the shutdown close are what they drive.
 func (s *stubStopper) Reserve() (string, error) { return "stubjob1", nil }
 func (s *stubStopper) Abort(string)             {}
-func (s *stubStopper) Start(jobs.StartRequest) error {
-	return errors.New("stub jobs service starts no process")
+func (s *stubStopper) Start(context.Context, jobs.StartRequest) (int, error) {
+	return 0, errors.New("stub jobs service starts no process")
 }
-func (s *stubStopper) Read(string, string) (string, error) {
-	return "", errors.New("stub jobs service reads nothing")
-}
-func (s *stubStopper) Preview(string, string) string { return "" }
-func (s *stubStopper) Kill(string, string) error {
-	return errors.New("stub jobs service kills nothing")
-}
-func (s *stubStopper) List(string) string   { return "" }
-func (s *stubStopper) Live(string) []string { return nil }
 
 func (s *stubStopper) Close() error {
 	if s.events != nil {
@@ -190,20 +181,20 @@ type realJobsProbe struct {
 	jobID         string
 }
 
-func (p *realJobsProbe) Start(req jobs.StartRequest) error {
+func (p *realJobsProbe) Start(ctx context.Context, req jobs.StartRequest) (int, error) {
 	original := req.OnExit
 	p.jobID = req.JobID
-	req.OnExit = func(er jobs.ExitResult) {
+	req.OnExit = func(pid int, text string) {
 		p.exits.Add(1)
 		signalOnce(p.exitEntered)
 		<-p.exitRelease
 		if original != nil {
-			original(er)
+			original(pid, text)
 		}
 		signalOnce(p.exitDelivered)
 		<-p.exitReturn
 	}
-	return p.Manager.Start(req)
+	return p.Manager.Start(ctx, req)
 }
 
 func (p *realJobsProbe) Close() error {
@@ -251,7 +242,7 @@ func TestRuntimeShutdownJoinsRealJobsWorkGroup(t *testing.T) {
 		return errors.Is(err, ErrOwned)
 	}
 	probe := &realJobsProbe{
-		Manager:       jobs.New(e.dataDir),
+		Manager:       jobs.New(),
 		events:        e.events,
 		exitEntered:   make(chan struct{}, 1),
 		exitDelivered: make(chan struct{}, 1),

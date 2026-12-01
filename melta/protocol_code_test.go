@@ -1531,7 +1531,7 @@ func TestBackgroundCompletionTurnOwnsCodeGroupAndCommandReport(t *testing.T) {
 		e := newOwnerEnv(t)
 		writeAgentDefinitions(t, e.configPath, projectionAgentsDocument)
 		e.fixtureStore(store)
-		e.fixtureJobs(jobs.New(t.TempDir()))
+		e.fixtureJobs(jobs.New())
 		r, err := e.open(context.Background())
 		testassert.NoError(t, err)
 		defer closeProjectionRuntime(r)
@@ -1546,7 +1546,7 @@ func TestBackgroundCompletionTurnOwnsCodeGroupAndCommandReport(t *testing.T) {
 		// background command; every later request (the tool continuation and
 		// the job completion's own Operation) is a plain text turn.
 		e.server.setScript(func(_ context.Context, body string) []string {
-			if strings.Contains(body, "Background process") || lastMessageRole(body) == "tool" {
+			if strings.Contains(lastUserText(body), `label="printf hi"`) || lastMessageRole(body) == "tool" {
 				return textTurnEvents("done")
 			}
 			return []string{
@@ -1578,12 +1578,15 @@ func TestBackgroundCompletionTurnOwnsCodeGroupAndCommandReport(t *testing.T) {
 		deadline := time.Now().Add(15 * time.Second)
 		for {
 			items := projectSessionItems(t, r, session)
-			if hasBackgroundCompletion(t, items, "Background process ") {
+			if hasBackgroundCompletion(t, items, "hi") {
 				break
 			}
 			testassert.Require(t, time.Now().Before(deadline), "the command completion never reached the Session: %s", itemKinds(t, items))
 			time.Sleep(10 * time.Millisecond)
 		}
+		items := projectSessionItems(t, r, session)
+		testassert.Require(t, backgroundStartCount(t, items) == 1, "background starts = %d, want exactly one", backgroundStartCount(t, items))
+		testassert.Require(t, projectedToolCallCount(t, items, "call-w") == 1 && projectedToolCallCount(t, items, "call-c") == 1, "write/start pair = (%d, %d), want each issued once", projectedToolCallCount(t, items, "call-w"), projectedToolCallCount(t, items, "call-c"))
 	})
 }
 

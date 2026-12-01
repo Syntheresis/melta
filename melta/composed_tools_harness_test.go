@@ -16,14 +16,14 @@ const (
 	testEntryID   = "fedcba9876543210fedcba9876543210"
 )
 
-// backgroundIDPattern extracts one started background job identity from a
-// retained immediate result.
-var backgroundIDPattern = regexp.MustCompile("Command running in the background with ID: `([0-9a-f]{8})`")
+// backgroundProcessPattern extracts one started background process ID from the
+// process ID text.
+var backgroundProcessPattern = regexp.MustCompile("Running in the background, process ID ([0-9]+)\\.")
 
-// backgroundJobID extracts the last started background job identity from one
+// backgroundProcessID extracts the last started background process ID from one
 // model request's accumulated text.
-func backgroundJobID(text string) string {
-	matches := backgroundIDPattern.FindAllStringSubmatch(text, -1)
+func backgroundProcessID(text string) string {
+	matches := backgroundProcessPattern.FindAllStringSubmatch(text, -1)
 	if len(matches) == 0 {
 		return ""
 	}

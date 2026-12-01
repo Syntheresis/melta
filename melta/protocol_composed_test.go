@@ -60,7 +60,7 @@ func composedFlowConfigDocument(modelEndpoint string) string {
 }
 
 const composedFlowAgentsDocument = `{
-  "main": {"model": "prov/m", "system_prompt": "simple", "tools": ["write_file", "read_file", "run_command", "process", "task"]},
+  "main": {"model": "prov/m", "system_prompt": "simple", "tools": ["write_file", "read_file", "run_command", "task"]},
   "childtype": {"model": "prov/m", "system_prompt": "simple"}
 }`
 
@@ -133,15 +133,13 @@ func (s *composedFlowServer) serve(w http.ResponseWriter, r *http.Request) {
 		composedWireToolCallTurn(w, "call-write-2", "write_file", `{"path":"composed.txt","content":"v2"}`)
 	case "start the job":
 		composedWireToolCallTurn(w, "call-job-start", "run_command", `{"command":"sleep 30","background":true}`)
-	case "list the processes":
-		composedWireToolCallTurn(w, "call-job-list", "process", `{"action":"list"}`)
 	case "kill the job":
-		jobID := backgroundJobID(composedWireConversationText(body))
-		if jobID == "" {
-			composedWireTextTurn(w, "no background job identity in the conversation")
+		pid := backgroundProcessID(composedWireConversationText(body))
+		if pid == "" {
+			composedWireTextTurn(w, "no background process ID in the conversation")
 			return
 		}
-		composedWireToolCallTurn(w, "call-job-kill", "process", fmt.Sprintf(`{"action":"kill","id":%q}`, jobID))
+		composedWireToolCallTurn(w, "call-job-kill", "run_command", fmt.Sprintf(`{"command":"kill -KILL -%s"}`, pid))
 	case "spawn the child":
 		composedWireToolCallTurn(w, "call-child", "task", `{"prompt":"child work","subagent_type":"childtype"}`)
 	case "child work":
@@ -740,9 +738,6 @@ func TestProtocolComposedFlow(t *testing.T) {
 		admissionBody, err := admissionHint.AsSessionChangedEvent()
 		testassert.NoError(t, err)
 
-		composedSubmit(t, c, main, "op-job-list", "list the processes")
-		composedAwaitQuiet(t, c, main, 1)
-
 		composedSubmit(t, c, main, "op-job-kill", "kill the job")
 		composedAwaitOp(t, c, main, "op-job-kill", protocol.OperationStatusSuccess)
 		// The finish hint is the witness: the first job hint whose revision
@@ -757,9 +752,8 @@ func TestProtocolComposedFlow(t *testing.T) {
 		}, "the job member's finish hint with its revision advanced past admission")
 		// At that witness everything published before the finish is consumed,
 		// so the accumulated stream must hold exactly the admission and finish
-		// hints. A duplicate publication, or a hint from the private process
-		// listing (membership unchanged), would precede this witness and
-		// make the count three.
+		// hints. A duplicate publication would precede this witness and make
+		// the count three.
 		testassert.Equal(t, stream.count(isJobHint), 2)
 		composedAwaitQuiet(t, c, main, 0)
 

@@ -3,12 +3,11 @@ package melta
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Syntheresis/melta/harness"
 	"github.com/Syntheresis/melta/internal/config"
@@ -17,40 +16,12 @@ import (
 	"github.com/Syntheresis/melta/model"
 )
 
-// The real-jobs background-lifecycle rows: the jobs service, the run_command
-// background start, and the process tool run against real background
-// processes through the composed tools fixture — the directly constructed
-// baseline tools over the real jobs service on one data root and a real
-// Harness — with the per-Session job limit, the retained immediate and limit
-// texts, and the per-Session stop scope proving no process-global stop.
-
-// backgroundIDPattern extracts one started background job identity from a
-// retained immediate result.
-var backgroundIDPattern = regexp.MustCompile("Command running in the background with ID: `([0-9a-f]{8})`")
-
-// backgroundJobID extracts the last started background job identity from one
-// model request's accumulated text.
-func backgroundJobID(text string) string {
-	matches := backgroundIDPattern.FindAllStringSubmatch(text, -1)
-	if len(matches) == 0 {
-		return ""
-	}
-	return matches[len(matches)-1][1]
-}
-
-// lifecycleRequestText joins every text part of every message of one model
-// request.
-func lifecycleRequestText(req model.Request) string {
-	var b strings.Builder
-	for _, msg := range req.Messages {
-		for _, part := range msg.Content {
-			if part.Kind == model.PartText {
-				b.WriteString(part.Text)
-			}
-		}
-	}
-	return b.String()
-}
+// The real-jobs background-lifecycle rows: the jobs service and the
+// run_command background start run against real background processes through
+// the composed tools fixture — the directly constructed baseline tools over
+// the real jobs service on one data root and a real Harness — with the
+// per-Session job limit, the process ID text, and the per-Session stop scope
+// proving no process-global stop.
 
 // requestUserText returns the last user message's text of one model request.
 func requestUserText(req model.Request) string {
@@ -69,25 +40,6 @@ func requestUserText(req model.Request) string {
 	return ""
 }
 
-// lastToolText returns the final tool message's text content — empty when
-// the final message is not a tool result.
-func lastToolText(req model.Request) string {
-	if len(req.Messages) == 0 {
-		return ""
-	}
-	last := req.Messages[len(req.Messages)-1]
-	if last.Role != "tool" {
-		return ""
-	}
-	var text strings.Builder
-	for _, part := range last.Content {
-		if part.Kind == model.PartText {
-			text.WriteString(part.Text)
-		}
-	}
-	return text.String()
-}
-
 // requestMessageRole returns the wire role of one model request's final
 // message: a tool result ends the current operation's follow-up turn, while
 // an earlier operation's tool results must not short-circuit a new one.
@@ -99,8 +51,9 @@ func requestMessageRole(req model.Request) model.Role {
 }
 
 // lifecycleFindCompletion returns one Session's first background completion
-// entry whose text contains want, failing when absent.
-func lifecycleFindCompletion(t *testing.T, th *toolsHarness, sessionID, want string) string {
+// entry whose text contains want, with its Operation ID and decoded value,
+// failing when absent.
+func lifecycleFindCompletion(t *testing.T, th *toolsHarness, sessionID, want string) (string, lifecycleCompletion) {
 	t.Helper()
 	entries, err := th.store.ReadEntries(context.Background(), sessionID, 0)
 	testassert.NoError(t, err)
@@ -109,24 +62,26 @@ func lifecycleFindCompletion(t *testing.T, th *toolsHarness, sessionID, want str
 			continue
 		}
 		var wire struct {
+			ID          string `json:"id"`
+			Label       string `json:"label"`
 			OperationID string `json:"operation_id"`
 			Content     string `json:"content"`
 		}
 		testassert.NoError(t, json.Unmarshal(entry.Payload, &wire))
 		if strings.Contains(wire.Content, want) {
-			return wire.OperationID
+			return wire.OperationID, lifecycleCompletion{id: wire.ID, label: wire.Label, content: wire.Content}
 		}
 	}
 	t.Fatalf("no background completion containing %q on session %s", want, sessionID)
-	return ""
+	return "", lifecycleCompletion{}
 }
 
 // TestBackgroundLifecycleJobsAcrossSessions proves the jobs rows against
-// real processes: the run_command background start and the process actions
-// against real short-lived processes in two Sessions with the retained
-// immediate and limit texts, the per-Session limit enforcing the jobs
-// capability's own bound, and stopping one Session killing only its own job
-// while the other Session's job stays live — no process-global stop.
+// real processes: the run_command background start in two Sessions with the
+// process ID text and the per-Session limit, stopping one idle Session with a
+// running job delivers its cancelled completion and wakes the Session while
+// the other Session's job survives, and the child's completion carries the
+// live environment without the managed key.
 func TestBackgroundLifecycleJobsAcrossSessions(t *testing.T) {
 	t.Run("memory", func(t *testing.T) {
 		testJobsAcrossSessions(t, storage.NewMemory())
@@ -147,51 +102,18 @@ func testJobsAcrossSessions(t *testing.T, store harness.Storage) {
 	// plugin opened: the call-time subprocess-environment producer, not any
 	// Open-captured copy, must scrub it from the spawned job.
 	managed := config.NewManagedEnv(filepath.Join(t.TempDir(), ".env"))
-	// The read loop's bounded rendezvous: every retry gets a fresh call ID,
-	// and the final assertion reads this last one — valid only after the
-	// loop observed the real output.
-	reads := 0
-	readCallID := "call-b-read"
 	modelFn := func(_ context.Context, req model.Request, _ model.Extra) (model.Stream, error) {
 		prompt := requestUserText(req)
 		if requestMessageRole(req) == "tool" {
-			// Readiness rendezvous through the model loop: while the turn
-			// following the read call still lacks the process output (the
-			// capture returned its placeholder), emit another read instead
-			// of the terminal turn — no sleep, no window, no stale poll.
-			if prompt == "read b" && !strings.Contains(lastToolText(req), "b-out|external-value|") {
-				reads++
-				if reads > 20 {
-					return nil, fmt.Errorf("the background job output never became readable after %d reads", reads)
-				}
-				id := backgroundJobID(lifecycleRequestText(req))
-				if id == "" {
-					return nil, fmt.Errorf("no background job identity in the conversation")
-				}
-				readCallID = fmt.Sprintf("call-b-read-%d", reads)
-				return toolCallStream(readCallID, "process", fmt.Sprintf(`{"action":"read","id":%q}`, id)), nil
-			}
 			return stopStream("done"), nil
 		}
 		switch prompt {
 		case "start a":
-			return toolCallStream("call-a-start", "run_command", `{"command":"printf a-out; sleep 30","background":true}`), nil
+			return toolCallStream("call-a-start", "run_command", `{"command":"sleep 30","background":true}`), nil
 		case "limit a":
 			return toolCallStream("call-a-limit", "run_command", `{"command":"true","background":true}`), nil
-		case "list a":
-			return toolCallStream("call-a-list", "process", `{"action":"list"}`), nil
 		case "start b":
 			return toolCallStream("call-b-start", "run_command", `{"command":"printf 'b-out|%s|%s' \"$MELTA_BG_EXTERNAL\" \"$MELTA_BG_MANAGED\"; sleep 30","background":true}`), nil
-		case "list b":
-			return toolCallStream("call-b-list", "process", `{"action":"list"}`), nil
-		case "list b again":
-			return toolCallStream("call-b-list-again", "process", `{"action":"list"}`), nil
-		case "read b":
-			id := backgroundJobID(lifecycleRequestText(req))
-			if id == "" {
-				return nil, fmt.Errorf("no background job identity in the conversation")
-			}
-			return toolCallStream("call-b-read", "process", fmt.Sprintf(`{"action":"read","id":%q}`, id)), nil
 		default:
 			return stopStream("done"), nil
 		}
@@ -200,7 +122,7 @@ func testJobsAcrossSessions(t *testing.T, store harness.Storage) {
 	testassert.NoError(t, err)
 	th := newToolsHarnessWith(t, modelFn, toolsHarnessOpts{
 		realJobs:      true,
-		advertise:     []string{"run_command", "process"},
+		advertise:     []string{"run_command"},
 		background:    background,
 		invocation:    invocation,
 		subprocessEnv: testSubprocessEnv(managed),
@@ -221,13 +143,11 @@ func testJobsAcrossSessions(t *testing.T, store harness.Storage) {
 	}
 	resultsA := th.readToolResults(sessionA)
 	immediate := resultsA["call-a-start"].Content
-	testassert.Require(t, strings.HasPrefix(immediate, "Command running in the background with ID: `"), "A immediate result = %q, want the retained background template", immediate)
-	jobA := backgroundJobID(immediate)
-	testassert.Require(t, jobA != "", "A immediate result = %q carries no job identity", immediate)
+	pidA := assertBackgroundImmediate(t, immediate)
 	th.submitAllowBuffered(sessionA, "op-a2", "limit a")
 	th.awaitSettled(sessionA, "op-a2")
 	resultsA = th.readToolResults(sessionA)
-	wantLimit := "run_command: background start: process: background process limit reached (1/1). Kill existing processes or wait for them to exit"
+	wantLimit := "The command could not be started: process: background process limit reached (1/1). Kill existing processes or wait for them to exit."
 	testassert.Equal(t, resultsA["call-a-limit"].Content, wantLimit)
 
 	// Session B's own start succeeds: the limit is per-Session.
@@ -235,43 +155,42 @@ func testJobsAcrossSessions(t *testing.T, store harness.Storage) {
 	th.awaitSettled(sessionB, "op-b1")
 	resultsB := th.readToolResults(sessionB)
 	immediateB := resultsB["call-b-start"].Content
-	jobB := backgroundJobID(immediateB)
-	testassert.Require(t, jobB != "" && jobB != jobA, "B immediate result = %q carries no distinct job identity", immediateB)
-	th.submitAllowBuffered(sessionB, "op-b2", "list b")
-	th.awaitSettled(sessionB, "op-b2")
-	resultsB = th.readToolResults(sessionB)
-	listB := resultsB["call-b-list"].Content
-	testassert.Require(t, strings.Contains(listB, jobB) && strings.Contains(listB, "(running for") && !strings.Contains(listB, jobA), "B list = %q, want the running line of B's own job %s; B list = %q leaks A's job %s", listB, jobB, listB, jobA)
+	pidB := assertBackgroundImmediate(t, immediateB)
+	testassert.Require(t, pidB != pidA, "B immediate result = %q names A's process ID", immediateB)
 
-	// Stopping Session A kills only A's job; B's job stays live.
+	// Stopping idle Session A delivers the cancelled completion with no output
+	// and admits its Operation.
 	testassert.NoError(t, th.h.Stop(context.Background(), sessionA))
-	completionOp := lifecycleFindCompletion(t, th, sessionA, "Background process "+jobA)
+	completionOp, completionA := lifecycleFindCompletion(t, th, sessionA, "The command was cancelled before it finished.")
+	testassert.Require(t, completionA.content == "The command was cancelled before it finished. It produced no output.", "A completion = %+v, want the cancelled text with no output", completionA)
+	testassert.Require(t, completionA.id == pidA && completionA.label == "sleep 30", "A completion = %+v, want the process ID %s and the command label", completionA, pidA)
 	th.awaitSettled(sessionA, completionOp)
 
-	// B's job is still running and readable after A's stop.
-	th.submit(sessionB, "op-b3", "list b again")
-	th.awaitSettled(sessionB, "op-b3")
-	resultsB = th.readToolResults(sessionB)
-	{
-		listAfter := resultsB["call-b-list-again"].Content
-		testassert.Require(t, strings.Contains(listAfter, jobB) && strings.Contains(listAfter, "(running for"), "B list after A's stop = %q, want B's job %s still running", listAfter, jobB)
+	// Ownership goes through the Session members: A's member is gone and B's
+	// job member is still there.
+	membersA, err := th.h.SessionMembers(context.Background(), sessionA)
+	testassert.NoError(t, err)
+	testassert.Require(t, len(membersA) == 0, "A members after its stop = %+v, want none", membersA)
+	membersB, err := th.h.SessionMembers(context.Background(), sessionB)
+	testassert.NoError(t, err)
+	testassert.Require(t, len(membersB) == 1 && membersB[0].Kind == "job", "B members after A's stop = %+v, want its live job member", membersB)
+
+	// Wait, bounded, for B's live preview to show its print before stopping it.
+	previewDeadline := time.Now().Add(15 * time.Second)
+	for {
+		preview, _ := th.toolOutput.preview(sessionB, "", "call-b-start")
+		if strings.Contains(preview, "b-out|external-value|") {
+			break
+		}
+		testassert.Require(t, time.Now().Before(previewDeadline), "B's live preview never showed its print")
+		time.Sleep(10 * time.Millisecond)
 	}
-	th.submitAllowBuffered(sessionB, "op-b4", "read b")
-	rec := th.awaitSettled(sessionB, "op-b4")
-	testassert.Require(t, rec.State.Status == harness.OperationSuccess, "op-b4 settled %q: %+v", rec.State.Status, rec.State)
-	resultsB = th.readToolResults(sessionB)
-	// The read loop terminated only after its final call observed the real
-	// output, so the last call's result is the readiness proof.
-	got := resultsB[readCallID].Content
-	testassert.Require(t, strings.Contains(got, "b-out|external-value|") && !strings.Contains(got, "managed-secret"), "%s = %q, want the live job's output with the external key present and the managed key absent", readCallID, got)
 
-	// A's killed job left no records behind.
-	th.submitAllowBuffered(sessionA, "op-a3", "list a")
-	th.awaitSettled(sessionA, "op-a3")
-	resultsA = th.readToolResults(sessionA)
-	testassert.Equal(t, resultsA["call-a-list"].Content, "No background processes.")
-
-	// The managed shutdown kills B's stray job through the capability's own
-	// scope close (the test's composed-scope cleanup), so the suite leaves no
-	// process behind.
+	// Stopping B delivers the running child's completion: the output it
+	// produced names the external environment value and never the managed key.
+	testassert.NoError(t, th.h.Stop(context.Background(), sessionB))
+	completionOp, completionB := lifecycleFindCompletion(t, th, sessionB, "b-out|external-value|")
+	testassert.Require(t, strings.HasPrefix(completionB.content, "The command was cancelled before it finished. Its output up to that point:\n") && strings.Contains(completionB.content, "b-out|external-value|") && !strings.Contains(completionB.content, "managed-secret"), "B completion = %q, want the live output with the external key present and the managed key absent", completionB.content)
+	testassert.Require(t, completionB.id == pidB, "B completion ID = %q, want the process ID %s", completionB.id, pidB)
+	th.awaitSettled(sessionB, completionOp)
 }

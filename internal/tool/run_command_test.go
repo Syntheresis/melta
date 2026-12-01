@@ -3,14 +3,13 @@ package tool
 import (
 	"context"
 	"encoding/json"
-	"errors"
-	"math"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Syntheresis/melta/internal/cmdoutput"
 	"github.com/Syntheresis/melta/internal/testassert"
@@ -21,247 +20,255 @@ func testCapture(spillDir string, maxBytes, maxLineChars int) *cmdoutput.Capture
 	return cmdoutput.NewCapture(cmdoutput.Options{Directory: spillDir, MaxBytes: maxBytes, MaxLineChars: maxLineChars})
 }
 
-// TestRunForegroundCommandTimeoutSendsTERMBeforeKILL pins the timeout
-// termination order: SIGTERM reaches the process group first, so a TERM
-// trap's output lands in the captured body before the timeout error.
-func TestRunForegroundCommandTimeoutSendsTERMBeforeKILL(t *testing.T) {
+// TestCommandResultTextRepairsInvalidUTF8 proves the result text is valid
+// UTF-8 with each invalid byte replaced by one U+FFFD, as settlement repairs
+// it.
+func TestCommandResultTextRepairsInvalidUTF8(t *testing.T) {
 	dir := t.TempDir()
-
-	output, err := RunForegroundCommand(context.Background(), "trap 'echo got-term; exit 0' TERM; sleep 10", dir, 1, testCapture(filepath.Join(dir, ".melta"), 0, 0), os.Environ())
-	var exitErr *ExitError
-	testassert.Require(t, errors.As(err, &exitErr), "error = %T %v, want *ExitError", err, err)
-	testassert.Require(t, strings.Contains(output, "got-term") && strings.Contains(exitErr.Output, "got-term"), "output=%q exitErr.Output=%q, want SIGTERM trap output before timeout error", output, exitErr.Output)
+	capture := testCapture(filepath.Join(dir, ".melta"), 0, 0)
+	defer capture.Close()
+	command, err := StartCommand(context.Background(), `head -c 16 /dev/zero | tr '\0' '\377'`, dir, os.Environ(), capture)
+	testassert.NoError(t, err)
+	text := command.Wait(context.Background(), 2).Text()
+	testassert.Require(t, utf8.ValidString(text), "result text is not valid UTF-8")
+	testassert.Require(t, text == strings.Repeat("\uFFFD", 16), "result text = %q, want one U+FFFD per invalid byte", text)
 }
 
-func TestRunCommandTerminateProcessUsesExistingWaitChannel(t *testing.T) {
-	cmd := exec.Command("sh", "-c", "trap '' TERM; sleep 10")
-	cmd.SysProcAttr = childProcAttr()
-	testassert.NoError(t, cmd.Start())
-	done := make(chan error, 1)
-	waitDone := make(chan struct{})
-	go func() {
-		done <- cmd.Wait()
-		close(waitDone)
-	}()
+// TestStartCommandTimeoutSendsTERMBeforeKILL pins the timeout termination
+// order: SIGTERM reaches the process group first, so a TERM trap's output
+// lands in the timed-out text.
+func TestStartCommandTimeoutSendsTERMBeforeKILL(t *testing.T) {
+	dir := t.TempDir()
+	capture := testCapture(filepath.Join(dir, ".melta"), 0, 0)
+	defer capture.Close()
 
-	terminateProcess(cmd, waitDone)
-
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-		}
-		t.Fatal("terminateProcess did not wait for the existing cmd.Wait channel")
-	}
+	command, err := StartCommand(context.Background(), "trap 'echo got-term; exit 0' TERM; sleep 10", dir, os.Environ(), capture)
+	testassert.NoError(t, err)
+	result := command.Wait(context.Background(), 1)
+	testassert.Require(t, result.Ending == TimedOut, "ending = %v, want TimedOut", result.Ending)
+	testassert.Require(t, strings.HasPrefix(result.Text(), "The command timed out after 1 seconds, before it finished. Its output up to that point:\n") && strings.Contains(result.Text(), "got-term"), "result = %q, want the SIGTERM trap output in the timeout text", result.Text())
 }
 
-// The classification oracles below drive the shared foreground body's
-// completed-versus-late cases deterministically through the Wait-returned
-// seam: a blocking child under a cancellable context, and a waitCommand
-// replacement that releases the Wait-returned point at a chosen moment.
-
-// TestRunForegroundCommandCancellationWhileRunningIsDeterministic cancels
-// the parent while the wait is seam-blocked: the classification must be the
-// parent cause (cancellation), not whichever wait channel later fires.
-func TestRunForegroundCommandCancellationWhileRunningIsDeterministic(t *testing.T) {
+// TestStartCommandTermIgnoringTimeoutEscalatesToKill covers the TERM-ignoring
+// command whose timeout ends it as TimedOut within the escalation bound.
+func TestStartCommandTermIgnoringTimeoutEscalatesToKill(t *testing.T) {
 	dir := t.TempDir()
+	capture := testCapture(filepath.Join(dir, ".melta"), 0, 0)
+	defer capture.Close()
+
+	started := time.Now()
+	command, err := StartCommand(context.Background(), "trap '' TERM; sleep 10", dir, os.Environ(), capture)
+	testassert.NoError(t, err)
+	result := command.Wait(context.Background(), 1)
+	testassert.Require(t, result.Ending == TimedOut, "ending = %v, want TimedOut", result.Ending)
+	testassert.Require(t, result.Text() == "The command timed out after 1 seconds, before it finished. It produced no output.", "result = %q, want the exact timeout text with no output", result.Text())
+	testassert.Require(t, time.Since(started) <= 3*time.Second, "elapsed %s, want the timeout escalation to converge promptly", time.Since(started))
+}
+
+// TestStartCommandCancelledBeforeStartSpawnsNothing pins the pre-start
+// cancellation: no spawn, and the cancelled text with no output.
+func TestStartCommandCancelledBeforeStartSpawnsNothing(t *testing.T) {
+	dir := t.TempDir()
+	probe := filepath.Join(dir, "cancelled-launched")
+	capture := testCapture(filepath.Join(dir, ".melta"), 0, 0)
+	defer capture.Close()
+
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	release := make(chan struct{})
-	origWait := waitCommand
-	waitCommand = func(cmd *exec.Cmd) error {
-		<-release
-		return origWait(cmd)
-	}
-	defer func() { waitCommand = origWait }()
-
-	errCh := make(chan error, 1)
-	go func() {
-		_, err := RunForegroundCommand(ctx, "sleep 5", dir, 60, testCapture(filepath.Join(dir, ".melta"), 0, 0), os.Environ())
-		errCh <- err
-	}()
-
-	time.Sleep(50 * time.Millisecond)
 	cancel()
-	close(release)
-
-	select {
-	case err := <-errCh:
-		var exitErr *ExitError
-		testassert.Require(t, errors.As(err, &exitErr) && exitErr.ExitCode == -1 && exitErr.Output == "command cancelled", "err = %v, want the exact cancellation ExitError", err)
-	case <-time.After(5 * time.Second):
-		t.Fatal("cancelled command did not return")
-	}
-}
-
-// TestRunForegroundCommandCompletedBeatsLateEvents completes the real wait
-// through the seam, holds the outcome until the late event is live, and
-// releases it into the runner's late branch: the already-finished command
-// must keep its real result under both a late deadline and a late
-// cancellation, whatever the wait channels raced.
-func TestRunForegroundCommandCompletedBeatsLateEvents(t *testing.T) {
-	t.Run("late deadline", func(t *testing.T) {
-		dir := t.TempDir()
-		origWait := waitCommand
-		waitCommand = func(cmd *exec.Cmd) error {
-			err := origWait(cmd)                // the real child finishes; its output is captured
-			time.Sleep(1200 * time.Millisecond) // hold the result past the 1s deadline
-			return err
-		}
-		defer func() { waitCommand = origWait }()
-
-		result, err := RunForegroundCommand(context.Background(), "printf ok", dir, 1, testCapture(filepath.Join(dir, ".melta"), 0, 0), os.Environ())
-		testassert.Require(t, err == nil && result == "ok", "result = (%q, %v), want the already-finished real result", result, err)
-	})
-
-	t.Run("late cancellation", func(t *testing.T) {
-		dir := t.TempDir()
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		origWait := waitCommand
-		waitCommand = func(cmd *exec.Cmd) error {
-			err := origWait(cmd)               // the real child finishes; its output is captured
-			time.Sleep(300 * time.Millisecond) // hold the result while the cancellation fires
-			return err
-		}
-		defer func() { waitCommand = origWait }()
-
-		errCh := make(chan error, 1)
-		resCh := make(chan string, 1)
-		go func() {
-			result, err := RunForegroundCommand(ctx, "printf ok", dir, 0, testCapture(filepath.Join(dir, ".melta"), 0, 0), os.Environ())
-			resCh <- result
-			errCh <- err
-		}()
-		time.Sleep(100 * time.Millisecond)
-		cancel()
-		select {
-		case result := <-resCh:
-			{
-				err := <-errCh
-				testassert.Require(t, err == nil && result == "ok", "result = (%q, %v), want the already-finished real result", result, err)
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatal("completed command did not return")
-		}
-	})
-}
-
-// TestRunForegroundCommandTimeoutOverflowRejectedBeforeLaunch proves the
-// overflow guard converts nothing and launches nothing.
-func TestRunForegroundCommandTimeoutOverflowRejectedBeforeLaunch(t *testing.T) {
-	dir := t.TempDir()
-	probe := filepath.Join(dir, "overflow-launched")
-
-	_, err := RunForegroundCommand(context.Background(), "touch "+probe, dir, int(math.MaxInt64/int64(time.Second))+1, testCapture(filepath.Join(dir, ".melta"), 0, 0), os.Environ())
-	testassert.Require(t, err != nil && strings.Contains(err.Error(), "overflows the seconds-to-duration conversion"), "err = %v, want the overflow rejection", err)
+	command, err := StartCommand(ctx, "touch "+probe, dir, os.Environ(), capture)
+	testassert.Require(t, err != nil && command == nil, "StartCommand = (%v, %v), want the context error without a command", command, err)
 	{
 		_, statErr := os.Stat(probe)
-		testassert.Require(t, os.IsNotExist(statErr), "command launched despite the overflow rejection")
+		testassert.Require(t, os.IsNotExist(statErr), "the command launched despite the cancelled context")
 	}
+	result := CancelledResult()
+	testassert.Require(t, result.Ending == Cancelled && result.Text() == "The command was cancelled before it finished. It produced no output.", "CancelledResult = %+v, want the exact cancelled text", result)
 }
 
-// TestRunForegroundCommandParentDeadlineIsCancellation pins that a
-// parent-context deadline — as opposed to the run's own configured timeout —
-// classifies as cancellation.
-func TestRunForegroundCommandParentDeadlineIsCancellation(t *testing.T) {
+// TestStartCommandFailureText pins the start-failure text: the error text with
+// its trailing period replaced by the one wrapped period.
+func TestStartCommandFailureText(t *testing.T) {
 	dir := t.TempDir()
+	missing := filepath.Join(dir, "missing")
+	capture := testCapture(filepath.Join(dir, ".melta"), 0, 0)
+	defer capture.Close()
+
+	_, err := StartCommand(context.Background(), "touch probe", missing, os.Environ(), capture)
+	testassert.Require(t, err != nil, "StartCommand in a missing directory succeeded")
+	text := StartFailureText(err)
+	testassert.Require(t, strings.HasPrefix(text, "The command could not be started: ") && strings.HasSuffix(text, ".") && !strings.HasSuffix(text, ".."), "StartFailureText = %q, want the start-failure text with one trailing period", text)
+}
+
+// TestStartCommandCancellationWhileRunningIsDeterministic cancels the parent
+// while the command runs: the ending is cancellation, never the exit status
+// the group then produced.
+func TestStartCommandCancellationWhileRunningIsDeterministic(t *testing.T) {
+	dir := t.TempDir()
+	capture := testCapture(filepath.Join(dir, ".melta"), 0, 0)
+	defer capture.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	command, err := StartCommand(ctx, "sleep 5", dir, os.Environ(), capture)
+	testassert.NoError(t, err)
+	cancel()
+	result := command.Wait(ctx, 0)
+	testassert.Require(t, result.Ending == Cancelled && result.Text() == "The command was cancelled before it finished. It produced no output.", "result = %+v, want the exact cancelled text", result)
+}
+
+// TestStartCommandCompletedBeatsLateEvents proves a command that already
+// returned keeps its real result under a late cancellation.
+func TestStartCommandCompletedBeatsLateEvents(t *testing.T) {
+	dir := t.TempDir()
+	capture := testCapture(filepath.Join(dir, ".melta"), 0, 0)
+	defer capture.Close()
+
+	command, err := StartCommand(context.Background(), "printf ok", dir, os.Environ(), capture)
+	testassert.NoError(t, err)
+	<-command.done
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	result := command.Wait(ctx, 1)
+	testassert.Require(t, result.Ending == RanToEnd && result.Text() == "ok", "result = (%v, %q), want the already-finished real result", result.Ending, result.Text())
+}
+
+// TestStartCommandParentDeadlineIsCancellation pins that a parent-context
+// deadline — as opposed to the run's own configured timeout — classifies as
+// cancellation.
+func TestStartCommandParentDeadlineIsCancellation(t *testing.T) {
+	dir := t.TempDir()
+	capture := testCapture(filepath.Join(dir, ".melta"), 0, 0)
+	defer capture.Close()
+
 	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(1*time.Second))
 	defer cancel()
-
-	_, err := RunForegroundCommand(ctx, "sleep 5", dir, 0, testCapture(filepath.Join(dir, ".melta"), 0, 0), os.Environ())
-	var exitErr *ExitError
-	testassert.Require(t, errors.As(err, &exitErr) && exitErr.ExitCode == -1 && strings.HasPrefix(exitErr.Output, "command cancelled"), "err = %v, want the cancellation classification for a parent deadline", err)
+	command, err := StartCommand(ctx, "sleep 5", dir, os.Environ(), capture)
+	testassert.NoError(t, err)
+	result := command.Wait(ctx, 0)
+	testassert.Require(t, result.Ending == Cancelled && result.Text() == "The command was cancelled before it finished. It produced no output.", "result = %+v, want the cancellation classification for a parent deadline", result)
 }
 
-// TestRunForegroundCommandNonZeroExitLargeOutputIsBounded pins the nonzero
-// exit settlement over large output: the captured body is bounded and the
-// full output spills beside the given spill directory, with the spill
-// marker inside ExitError.Output.
-func TestRunForegroundCommandNonZeroExitLargeOutputIsBounded(t *testing.T) {
-	home := t.TempDir()
-	spillDir := filepath.Join(home, ".melta")
-
-	output, err := RunForegroundCommand(context.Background(), "printf 'abcdefg\\n1234567\\n' && exit 7", "", 2, testCapture(spillDir, 12, 5), os.Environ())
-	var exitErr *ExitError
-	testassert.Require(t, errors.As(err, &exitErr), "error = %T %v, want *ExitError", err, err)
-	testassert.Require(t, output != "abcdefg\n1234567\n", "output = %q, want bounded output", output)
-	testassert.Require(t, strings.Contains(exitErr.Output, "Error: Exit code 7\n") && strings.Contains(exitErr.Output, "Full output (16 bytes) saved to: "+home+"/.melta/cmd_output_"), "ExitError.Output = %q, missing exit header; ExitError.Output = %q, want spill marker", exitErr.Output, exitErr.Output)
-}
-
-// TestRunForegroundCommandTimeoutLargeOutputIsBounded pins the timeout
-// settlement over large output: the timeout header plus the bounded body
-// and the spill marker inside ExitError.Output.
-func TestRunForegroundCommandTimeoutLargeOutputIsBounded(t *testing.T) {
-	home := t.TempDir()
-	spillDir := filepath.Join(home, ".melta")
-
-	output, err := RunForegroundCommand(context.Background(), "printf 'abcdefg\\n1234567\\n'; sleep 5", "", 1, testCapture(spillDir, 12, 5), os.Environ())
-	var exitErr *ExitError
-	testassert.Require(t, errors.As(err, &exitErr), "error = %T %v, want *ExitError", err, err)
-	testassert.Require(t, output != "abcdefg\n1234567\n", "output = %q, want bounded output", output)
-	testassert.Require(t, strings.Contains(exitErr.Output, "Error: Exit code -1 (timeout)\n") && strings.Contains(exitErr.Output, "Full output (16 bytes) saved to: "+home+"/.melta/cmd_output_"), "ExitError.Output = %q, missing timeout header; ExitError.Output = %q, want spill marker", exitErr.Output, exitErr.Output)
-}
-
-// TestRunForegroundCommandTimeoutKillsNearConfiguredDeadline pins that a
-// configured timeout kills the run close to its deadline and settles the
-// retained timeout ExitError.
-func TestRunForegroundCommandTimeoutKillsNearConfiguredDeadline(t *testing.T) {
+// TestStartCommandExitTexts pins the completed text: empty for an exit 0 with
+// no output, the exit-code line alone for a nonzero exit with no output, and
+// the output plus the exit-code line otherwise.
+func TestStartCommandExitTexts(t *testing.T) {
 	dir := t.TempDir()
-	start := time.Now()
-
-	_, err := RunForegroundCommand(context.Background(), "sleep 2", dir, 1, testCapture(filepath.Join(dir, ".melta"), 0, 0), os.Environ())
-	var exitErr *ExitError
-	testassert.Require(t, errors.As(err, &exitErr), "error = %T %v, want *ExitError", err, err)
-	testassert.Require(t, exitErr.ExitCode == -1 && strings.Contains(exitErr.Output, "timeout"), "ExitError = %+v, want timeout with exit code -1", exitErr)
+	run := func(t *testing.T, command string) CommandResult {
+		t.Helper()
+		capture := testCapture(filepath.Join(dir, ".melta"), 0, 0)
+		defer capture.Close()
+		started, err := StartCommand(context.Background(), command, dir, os.Environ(), capture)
+		testassert.NoError(t, err)
+		return started.Wait(context.Background(), 0)
+	}
 	{
-		elapsed := time.Since(start)
-		testassert.Require(t, elapsed <= 1500*time.Millisecond, "timeout elapsed %s, want command killed close to the configured deadline", elapsed)
+		result := run(t, "true")
+		testassert.Require(t, result.Ending == RanToEnd && result.Text() == "" && result.Err == nil, "result = %+v, want an empty completed text", result)
+	}
+	{
+		result := run(t, "exit 3")
+		testassert.Require(t, result.Ending == RanToEnd && result.Text() == "Exit code: 3" && result.Err == nil, "result = %+v, want the exit-code line alone", result)
+	}
+	{
+		result := run(t, "printf fail && exit 7")
+		testassert.Require(t, result.Ending == RanToEnd && result.Text() == "fail\nExit code: 7", "result = %+v, want the output and the exit-code line", result)
+	}
+	{
+		result := run(t, "echo hello; exit 3")
+		testassert.Require(t, result.Ending == RanToEnd && result.Text() == "hello\nExit code: 3", "result = %+v, want the existing newline before the exit-code line", result)
 	}
 }
 
-// TestRunForegroundCommandCancellationOutput pins the delivered-cancellation
-// output shape with buffered output: the cancellation header plus bounded
-// output and the spill marker. The empty-output "command cancelled" marker is
-// owned by TestRunForegroundCommandCancellationWhileRunningIsDeterministic.
-func TestRunForegroundCommandCancellationOutput(t *testing.T) {
-	t.Run("non-empty", func(t *testing.T) {
-		home := t.TempDir()
-		ready := home + "/ready"
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		errCh := make(chan error, 1)
-		outCh := make(chan string, 1)
-		command := "printf 'abcdefg\\n1234567\\n'; touch " + ready + "; sleep 5"
-		go func() {
-			output, err := RunForegroundCommand(ctx, command, "", 5, testCapture(filepath.Join(home, ".melta"), 12, 5), os.Environ())
-			outCh <- output
-			errCh <- err
-		}()
-		for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); {
-			if _, err := os.Stat(ready); err == nil {
-				break
-			}
-			time.Sleep(10 * time.Millisecond)
+// TestStartCommandKilledByOutsideSignal pins the leader's signal death as
+// Killed with its signal name.
+func TestStartCommandKilledByOutsideSignal(t *testing.T) {
+	dir := t.TempDir()
+	capture := testCapture(filepath.Join(dir, ".melta"), 0, 0)
+	defer capture.Close()
+
+	command, err := StartCommand(context.Background(), "exec sleep 30", dir, os.Environ(), capture)
+	testassert.NoError(t, err)
+	testassert.NoError(t, syscall.Kill(command.PID(), syscall.SIGKILL))
+	result := command.Wait(context.Background(), 0)
+	testassert.Require(t, result.Ending == Killed && result.Text() == "The command was killed by signal SIGKILL before it finished. It produced no output.", "result = %+v, want the killed text with SIGKILL", result)
+}
+
+// TestStartCommandNonZeroExitLargeOutputIsBounded pins the nonzero exit over
+// large output: the captured body is bounded and the full output spills beside
+// the given spill directory, with the spill marker in the result text.
+func TestStartCommandNonZeroExitLargeOutputIsBounded(t *testing.T) {
+	home := t.TempDir()
+	capture := testCapture(filepath.Join(home, ".melta"), 12, 5)
+	defer capture.Close()
+
+	command, err := StartCommand(context.Background(), "printf 'abcdefg\\n1234567\\n' && exit 7", "", os.Environ(), capture)
+	testassert.NoError(t, err)
+	result := command.Wait(context.Background(), 2)
+	testassert.Require(t, result.Ending == RanToEnd && result.Text() != "abcdefg\n1234567\n" && strings.HasSuffix(result.Text(), "Exit code: 7"), "result = %+v, want bounded output ending with the exit code", result)
+	testassert.Require(t, strings.Contains(result.Text(), "Full output (16 bytes) saved to: "+home+"/.melta/cmd_output_"), "result = %q, want the spill marker", result.Text())
+}
+
+// TestStartCommandTimeoutLargeOutputIsBounded pins the timeout settlement over
+// large output: the timeout text, the suffix, and the spill marker.
+func TestStartCommandTimeoutLargeOutputIsBounded(t *testing.T) {
+	home := t.TempDir()
+	capture := testCapture(filepath.Join(home, ".melta"), 12, 5)
+	defer capture.Close()
+
+	command, err := StartCommand(context.Background(), "printf 'abcdefg\\n1234567\\n'; sleep 5", "", os.Environ(), capture)
+	testassert.NoError(t, err)
+	result := command.Wait(context.Background(), 1)
+	testassert.Require(t, result.Ending == TimedOut && strings.HasPrefix(result.Text(), "The command timed out after 1 seconds, before it finished. Its output up to that point:\n") && result.Text() != "abcdefg\n1234567\n", "result = %+v, want the timeout text with bounded output", result)
+	testassert.Require(t, strings.Contains(result.Text(), "Full output (16 bytes) saved to: "+home+"/.melta/cmd_output_"), "result = %q, want the spill marker", result.Text())
+}
+
+// TestStartCommandTimeoutKillsNearConfiguredDeadline pins that a configured
+// timeout kills the run close to its deadline.
+func TestStartCommandTimeoutKillsNearConfiguredDeadline(t *testing.T) {
+	dir := t.TempDir()
+	capture := testCapture(filepath.Join(dir, ".melta"), 0, 0)
+	defer capture.Close()
+	started := time.Now()
+
+	command, err := StartCommand(context.Background(), "sleep 2", dir, os.Environ(), capture)
+	testassert.NoError(t, err)
+	result := command.Wait(context.Background(), 1)
+	testassert.Require(t, result.Ending == TimedOut && strings.Contains(result.Text(), "timed out"), "result = %+v, want the timeout text", result)
+	testassert.Require(t, time.Since(started) <= 1500*time.Millisecond, "timeout elapsed %s, want the command killed close to the configured deadline", time.Since(started))
+}
+
+// TestStartCommandCancellationOutput pins the cancellation text with buffered
+// output.
+func TestStartCommandCancellationOutput(t *testing.T) {
+	home := t.TempDir()
+	ready := home + "/ready"
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	capture := testCapture(filepath.Join(home, ".melta"), 12, 5)
+	defer capture.Close()
+	command := "printf 'abcdefg\\n1234567\\n'; touch " + ready + "; sleep 5"
+	started, err := StartCommand(ctx, command, "", os.Environ(), capture)
+	testassert.NoError(t, err)
+	for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); {
+		if _, err := os.Stat(ready); err == nil {
+			break
 		}
-		{
-			_, err := os.Stat(ready)
-			testassert.NoError(t, err)
-		}
-		cancel()
-		var exitErr *ExitError
-		select {
-		case err := <-errCh:
-			testassert.Require(t, errors.As(err, &exitErr), "error = %T %v, want *ExitError", err, err)
-		case <-time.After(2 * time.Second):
-			t.Fatal("cancelled command did not return")
-		}
-		output := <-outCh
-		testassert.Require(t, strings.HasPrefix(exitErr.Output, "command cancelled\n") && strings.Contains(exitErr.Output, "Full output (16 bytes) saved to: "+home+"/.melta/cmd_output_"), "ExitError.Output = %q, want cancellation header plus output; ExitError.Output = %q, want spill marker", exitErr.Output, exitErr.Output)
-		testassert.Require(t, output != "abcdefg\n1234567\n", "output = %q, want bounded output", output)
-	})
+		time.Sleep(10 * time.Millisecond)
+	}
+	{
+		_, err := os.Stat(ready)
+		testassert.NoError(t, err)
+	}
+	cancel()
+	result := started.Wait(ctx, 5)
+	testassert.Require(t, result.Ending == Cancelled && strings.HasPrefix(result.Text(), "The command was cancelled before it finished. Its output up to that point:\n") && strings.Contains(result.Text(), "Full output (16 bytes) saved to: "+home+"/.melta/cmd_output_"), "result = %+v, want the cancellation text with bounded output and the spill marker", result)
+	testassert.Require(t, result.Text() != "abcdefg\n1234567\n", "result = %q, want bounded output", result.Text())
+}
+
+// TestSignalName pins the named signal and the decimal fallback.
+func TestSignalName(t *testing.T) {
+	testassert.Equal(t, SignalName(syscall.SIGTERM), "SIGTERM")
+	testassert.Equal(t, SignalName(syscall.Signal(999)), "999")
 }
 
 func TestRunCommandArgs(t *testing.T) {

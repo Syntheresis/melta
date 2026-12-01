@@ -363,7 +363,7 @@ func open(ctx context.Context, options options) (*Melta, error) {
 		return unwind(fmt.Errorf("melta: OpenStore must return a storage and its closer: %w", harness.ErrInvalid))
 	}
 	acquired = append(acquired, closeStorage)
-	jobsService := newJobs(dataDir)
+	jobsService := newJobs()
 	acquired = append(acquired, jobsService.Close)
 	toolOutput := newLiveToolOutput(obs)
 	background := &backgroundBridge{}
@@ -456,7 +456,7 @@ type jobsService interface {
 	Close() error
 }
 
-var newJobs = func(dataDir string) jobsService { return jobs.New(dataDir) }
+var newJobs = func() jobsService { return jobs.New() }
 
 var openStore = func(ctx context.Context, dataDir string) (harness.Storage, func() error, error) {
 	if err := ctx.Err(); err != nil {

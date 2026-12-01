@@ -44,8 +44,9 @@ func TestStandardToolErrorDiagnosticsAreBounded(t *testing.T) {
 	longError := errors.New(strings.Repeat("x", maxDiagnosticBytes+10))
 	got := mutationOutcome("call", "", tool.MutationUncertain, longError)
 	testassert.Require(t, got.Result.Status == model.ResultError && len(got.Result.Content) == maxDiagnosticBytes && got.Evidence == harness.ExecutionUnknown, "mutation outcome = %+v", got)
-	got = backgroundStartOutcome("call", longError)
-	testassert.Require(t, got.Result.Status == model.ResultError && len(got.Result.Content) == maxDiagnosticBytes, "background outcome = %+v", got)
+	got = startErrorOutcome(context.Background(), "call", longError)
+	want := "The command could not be started: " + longError.Error() + "."
+	testassert.Require(t, got.Result.Status == model.ResultError && got.Result.Content == want, "start-failure outcome = %+v, want the full text %q", got, want)
 }
 
 // TestWriteFileWithoutTurnEntryFailsClosed proves the turn reference rule: a
@@ -161,7 +162,7 @@ func TestValidateConfigSettings(t *testing.T) {
 		"", " ", "{}", "null",
 		`{"max_output_bytes":null,"read_max_lines":null,"read_line_max_chars":null,"command_timeout":null}`,
 		`{"max_output_bytes":1,"read_max_lines":1,"read_line_max_chars":1,"command_timeout":1}`,
-		`{"max_output_bytes":9223372036854775807,"read_max_lines":1,"read_line_max_chars":1,"command_timeout":1}`,
+		`{"max_output_bytes":131072,"read_line_max_chars":5000}`,
 		`{"command_timeout":9223372036}`,
 		// Every other member is ignored, including max_background_processes
 		// regardless of its JSON value.
@@ -175,6 +176,7 @@ func TestValidateConfigSettings(t *testing.T) {
 	}
 	for _, raw := range []string{
 		`{"max_output_bytes":0}`, `{"read_max_lines":-1}`, `{"read_line_max_chars":0}`, `{"command_timeout":0}`,
+		`{"max_output_bytes":131073}`, `{"read_line_max_chars":5001}`,
 		`{"command_timeout":-5}`,
 		`{"max_output_bytes":"many"}`, `{"read_max_lines":true}`, `{"command_timeout":1.5}`,
 		// Integer overflow and the seconds-to-duration bound (MaxInt64/time.Second).
@@ -192,11 +194,11 @@ func TestValidateConfigSettings(t *testing.T) {
 	}
 }
 
-// TestStandardToolDeclarations proves the baseline advertisement: the five
+// TestStandardToolDeclarations proves the baseline advertisement: the four
 // standard declarations arrive in order, each with its own name, a nonempty
 // description and a valid parameters schema.
 func TestStandardToolDeclarations(t *testing.T) {
-	want := []string{"read_file", "write_file", "edit_file", "run_command", "process"}
+	want := []string{"read_file", "write_file", "edit_file", "run_command"}
 	declarations := standardToolDeclarations()
 	testassert.Equal(t, len(declarations), len(want))
 	for i, declaration := range declarations {
@@ -230,7 +232,7 @@ func assertJSONEqual(t *testing.T, got json.RawMessage, want any) {
 const wantRunCommandDescription = `Executes a shell command and returns combined stdout and stderr.
 - Each call starts a fresh shell in the project root. Environment variables, aliases, and working directory do not persist between calls. Use "cd /path && command" if you need a different working directory.
 - Foreground commands use the default timeout. Background commands run until they exit, are killed, or reach an explicit timeout parameter.
-- For commands that may run for a long time, keep producing output, wait on external state, and are not needed before your next step, set background=true. It returns immediately with a process ID. You will be notified when it finishes. To read its output while it is still running, or to kill it, use process. Do not use background=true for commands that will probably finish in a few seconds.
+- For commands that may run for a long time, keep producing output, wait on external state, and are not needed before your next step, set background=true. It returns immediately with a process ID, and its output arrives when it ends. To stop it and everything it started, run ` + "`kill -KILL -<process ID>`" + `. Do not use background=true for commands that will probably finish in a few seconds.
 - Do not use this tool to read file contents — use read_file. Do not use this tool to edit files — use edit_file or write_file.`
 
 // wantRunCommandParameters is the independent golden fixture for the one
@@ -254,30 +256,6 @@ const wantRunCommandParameters = `{
   "required": ["command"]
 }`
 
-// wantProcessDescription and wantProcessParameters are the independent golden
-// fixtures for the process tool's model-visible surface, verified against the
-// retained values. They are deliberately test-local literals rather than the
-// production constants, so drift in descriptions.go fails these tests.
-const wantProcessDescription = "Manage background processes started by run_command with background=true.\n" +
-	"\t- Use action \"read\" with id to read the output of a running background process.\n" +
-	"\t- Use action \"kill\" with id to terminate a background process.\n" +
-	"\t- Use action \"list\" to list background processes in the current session and their status."
-
-const wantProcessParameters = `{
-  "type": "object",
-  "properties": {
-    "action": {
-      "type": "string",
-      "description": "Action to perform: \"read\" to get output, \"kill\" to terminate, \"list\" to list processes in the current session."
-    },
-    "id": {
-      "type": "string",
-      "description": "Process ID returned by run_command with background=true."
-    }
-  },
-  "required": ["action"]
-}`
-
 // TestRunCommandDescriptionAndSchemaMatchRetained pins the ordinary
 // run_command surface to the retained text: the complete description with the
 // background bullets and the retained schema. The expectations are independent
@@ -291,18 +269,4 @@ func TestRunCommandDescriptionAndSchemaMatchRetained(t *testing.T) {
 	}
 	testassert.Check(t, ordinary.Description == wantRunCommandDescription, "ordinary description = %q, want the retained description %q", ordinary.Description, wantRunCommandDescription)
 	assertJSONEqual(t, ordinary.Parameters, json.RawMessage(wantRunCommandParameters))
-}
-
-// TestProcessDescriptionAndSchemaMatchRetained pins the process tool's
-// model-visible surface to the independent test-local fixtures.
-func TestProcessDescriptionAndSchemaMatchRetained(t *testing.T) {
-	var got model.ToolDefinition
-	for _, declaration := range standardToolDeclarations() {
-		if declaration.id == "process" {
-			got = declaration.definition
-		}
-	}
-	testassert.Check(t, got.Description == wantProcessDescription, "process description = %q, want the retained description %q", got.Description, wantProcessDescription)
-	assertJSONEqual(t, got.Parameters, json.RawMessage(wantProcessParameters))
-	testassert.Check(t, got.Name == "process", "process definition = %+v, want name process", got)
 }

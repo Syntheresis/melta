@@ -1,9 +1,9 @@
 package melta
 
-// The baseline standard tools: the five owner-constructed Tool
+// The baseline standard tools: the four owner-constructed Tool
 // implementations — read_file, write_file, and edit_file over the shared file
 // operations, snapshot bookkeeping, and artifact-derived code groups, plus
-// the foreground/background command and process tools.
+// the foreground/background command tool.
 // They are ordinary composition members compiled directly into every
 // Melta: they are never optional plugin exports, and file tools carry no
 // process dependency.
@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -36,12 +37,20 @@ import (
 // own tool-boundary bound.
 const maxDiagnosticBytes = 512
 
+// commandOutputBound and commandLineBound bound one command's whole text under
+// the 448 KiB tool-result bound even after UTF-8 repair, so the exit-code line
+// is never cut.
+const (
+	commandOutputBound = 131072
+	commandLineBound   = 5000
+)
+
 // toolSettings is the tools' private configuration, decoded with json.Unmarshal
 // from the top-level tools section. Nil input and missing or null-valued
-// members keep the defaults; every consumed limit must be positive, and
-// command_timeout must fit its seconds-to-time.Duration conversion. Every
-// other member is ignored, including max_background_processes regardless of
-// its JSON value.
+// members keep the defaults; every consumed limit must be positive, the command
+// output and line limits are bounded, and command_timeout must fit its
+// seconds-to-time.Duration conversion. Every other member is ignored, including
+// max_background_processes regardless of its JSON value.
 type toolSettings struct {
 	MaxOutputBytes   int `json:"max_output_bytes"`
 	ReadMaxLines     int `json:"read_max_lines"`
@@ -65,10 +74,14 @@ func decodeToolSettings(raw json.RawMessage) (toolSettings, error) {
 	switch {
 	case s.MaxOutputBytes <= 0:
 		return toolSettings{}, errors.New("tools: max_output_bytes must be positive")
+	case s.MaxOutputBytes > commandOutputBound:
+		return toolSettings{}, fmt.Errorf("tools: max_output_bytes must be at most %d", commandOutputBound)
 	case s.ReadMaxLines <= 0:
 		return toolSettings{}, errors.New("tools: read_max_lines must be positive")
 	case s.ReadLineMaxChars <= 0:
 		return toolSettings{}, errors.New("tools: read_line_max_chars must be positive")
+	case s.ReadLineMaxChars > commandLineBound:
+		return toolSettings{}, fmt.Errorf("tools: read_line_max_chars must be at most %d", commandLineBound)
 	case s.CommandTimeout <= 0:
 		return toolSettings{}, errors.New("tools: command_timeout must be positive")
 	case int64(s.CommandTimeout) > math.MaxInt64/int64(time.Second):
@@ -103,7 +116,7 @@ func (s toolSettings) toolsConfig() config.ToolsConfig {
 // Operation's admitted-input identity and drops it afterward. No environment
 // key set is captured here — the command paths resolve the live subprocess
 // environment through the ToolContext's call-time producer, and the jobs
-// service is a field of the two tools that call it.
+// service is a field of run_command.
 type standardTools struct{ dataDir string }
 
 func (in *standardTools) settings(inv Invocation) (toolSettings, error) {
@@ -134,12 +147,6 @@ func boundedDiagnostic(cause error) string {
 	}
 	return msg
 }
-
-// runForegroundCommandFn is the one seam over the shared foreground runner:
-// commandOutcome routes through it, so tests drive the runner's settled
-// ExitError shapes with a context cancelled after the runner returns.
-// Nil-free in production; it simply delegates to tool.RunForegroundCommand.
-var runForegroundCommandFn = tool.RunForegroundCommand
 
 func toolError(callID string, err error) harness.ToolOutcome {
 	return harness.ToolOutcome{Result: model.ToolResult{CallID: callID, Status: model.ResultError, Content: boundedDiagnostic(err)}}
@@ -220,12 +227,12 @@ func (in *standardTools) edit(_ context.Context, tc ToolContext, call model.Tool
 
 // runCommandTool is the run_command tool: always available and executed
 // through the shell. background=true starts a job through the
-// background bridge and returns the retained immediate text; every start
-// failure renders through the one wrapper. Its own fields are the file-tool
-// state (for the spill directory and settings), the jobs service the
-// background start calls, and the live-output registry that tracks the
-// starting call's output preview and publishes its `tool_output_changed`
-// notices for both foreground and background commands.
+// background bridge and returns the process ID text; every start failure
+// renders the start-failure text. Its own fields are the file-tool state (for
+// the spill directory and settings), the jobs service the background start
+// calls, and the live-output registry that tracks the starting call's output
+// preview and publishes its `tool_output_changed` notices for both foreground
+// and background commands.
 type runCommandTool struct {
 	inst       *standardTools
 	jobs       jobs.Jobs
@@ -246,14 +253,9 @@ func (t runCommandTool) run(ctx context.Context, tc ToolContext, call model.Tool
 		return toolError(call.ID, err)
 	}
 	if background {
-		return t.backgroundOutcome(ctx, call.ID, command, timeout, tc)
+		return t.backgroundOutcome(ctx, call.ID, command, timeout, tc, s)
 	}
-	env, err := commandEnvironment(ctx, tc)
-	if err != nil {
-		return toolError(call.ID, err)
-	}
-	spillDir := filepath.Join(t.inst.dataDir, "code", tc.AdmittedEntry.SessionID, "output")
-	return t.foregroundOutcome(ctx, call.ID, command, tc, timeout, s, spillDir, env)
+	return t.foregroundOutcome(ctx, call.ID, command, tc, timeout, s)
 }
 
 // errNoSubprocessEnv is the one missing-producer diagnostic shared by the
@@ -278,29 +280,44 @@ func commandEnvironment(ctx context.Context, tc ToolContext) ([]string, error) {
 	return env, nil
 }
 
+// newCapture builds the one bounded capture both modes use, over the calling
+// Session's output directory, publishing its throttled change notices on the
+// Operation scope.
+func (t runCommandTool) newCapture(tc ToolContext, callID string, s toolSettings) *cmdoutput.Capture {
+	sessionID := tc.AdmittedEntry.SessionID
+	return cmdoutput.NewCapture(cmdoutput.Options{
+		Directory:    filepath.Join(t.inst.dataDir, "code", sessionID, "output"),
+		SpillPrefix:  "cmd_output_",
+		MaxBytes:     s.MaxOutputBytes,
+		MaxLineChars: s.ReadLineMaxChars,
+		OnChange: func() {
+			t.toolOutput.publishChanged(tc.Workspace, sessionID, tc.OperationID, callID)
+		},
+	})
+}
+
 // backgroundOutcome starts one background job for the call: it
 // refuses a missing subprocess-environment producer before any reservation,
-// reserves the identity, registers the starting call's live output preview,
-// hands the spawn to the background bridge, resolves the job's exact
-// environment at the admitted Jobs start handoff, aborts the reservation and
-// removes the preview when the bridge or the start rejects, and returns the
-// retained immediate template on success. Its output is the same registry
-// entry and the same `tool_output_changed` notice a foreground command
-// publishes, addressed by the call that started the job. Every start failure —
-// reserve, handoff, or spawn — renders through the one legacy wrapper.
-func (t runCommandTool) backgroundOutcome(ctx context.Context, callID, command string, timeoutSec int, tc ToolContext) harness.ToolOutcome {
+// reserves the identity, builds and registers the starting call's live output
+// preview, hands the spawn to the background bridge, resolves the job's exact
+// environment at the admitted Jobs start handoff, aborts the reservation,
+// removes the preview and closes the capture when the bridge or the start
+// rejects, and returns the process ID text on success. A cancellation before
+// the start is interrupted; every other start failure is the start-failure
+// text.
+func (t runCommandTool) backgroundOutcome(ctx context.Context, callID, command string, timeoutSec int, tc ToolContext, s toolSettings) harness.ToolOutcome {
 	if tc.SubprocessEnv == nil {
-		return toolError(callID, errNoSubprocessEnv)
+		return startErrorOutcome(ctx, callID, errNoSubprocessEnv)
 	}
 	jobsInst := t.jobs
 	sessionID := tc.AdmittedEntry.SessionID
 	jobID, err := jobsInst.Reserve()
 	if err != nil {
-		return backgroundStartOutcome(callID, err)
+		return startErrorOutcome(ctx, callID, err)
 	}
-	t.toolOutput.register(sessionID, tc.OperationID, callID, func() string {
-		return jobsInst.Preview(sessionID, jobID)
-	})
+	capture := t.newCapture(tc, callID, s)
+	t.toolOutput.register(sessionID, tc.OperationID, callID, capture.Preview)
+	var pid int
 	err = tc.Background.StartJob(ctx, jobID, func(ctx context.Context, deliver func(harness.BackgroundCompletion) error) error {
 		// The environment resolves at the admitted start handoff, and the
 		// exact slice is the job process's environment; a
@@ -309,7 +326,8 @@ func (t runCommandTool) backgroundOutcome(ctx context.Context, callID, command s
 		if envErr != nil {
 			return envErr
 		}
-		return jobsInst.Start(jobs.StartRequest{
+		var startErr error
+		pid, startErr = jobsInst.Start(ctx, jobs.StartRequest{
 			JobID:      jobID,
 			SessionID:  sessionID,
 			Workspace:  tc.Workspace,
@@ -317,147 +335,82 @@ func (t runCommandTool) backgroundOutcome(ctx context.Context, callID, command s
 			TimeoutSec: timeoutSec,
 			Env:        env,
 			Config:     tc.Invocation.jobsSettings(),
-			OnExit: func(er jobs.ExitResult) {
-				_ = deliver(harness.BackgroundCompletion{ID: jobID, Label: command, Content: legacyCompletionText(er)}) // terminal for the job's completion; the exit callback has nowhere to propagate
+			Capture:    capture,
+			OnExit: func(pid int, text string) {
+				_ = deliver(harness.BackgroundCompletion{ID: strconv.Itoa(pid), Label: command, Content: text}) // terminal for the job's completion; the exit callback has nowhere to propagate
 				t.toolOutput.remove(sessionID, tc.OperationID, callID)
 			},
-			OnChange: func() {
-				t.toolOutput.publishChanged(tc.Workspace, sessionID, tc.OperationID, callID)
-			},
 		})
+		return startErr
 	})
 	if err != nil {
 		jobsInst.Abort(jobID) // idempotent: removes the reservation if it still exists
 		t.toolOutput.remove(sessionID, tc.OperationID, callID)
-		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
-			return harness.ToolOutcome{Result: model.ToolResult{CallID: callID, Status: model.ResultInterrupted, Content: "command cancelled"}}
-		}
-		return backgroundStartOutcome(callID, err)
+		capture.Close()
+		return startErrorOutcome(ctx, callID, err)
 	}
 	return harness.ToolOutcome{Result: model.ToolResult{
-		CallID: callID,
-		Status: model.ResultSuccess,
-		Content: fmt.Sprintf("Command running in the background with ID: `%s`. You will be notified when it finishes. If your next steps do not depend on its output, continue with them; otherwise use process to read the output.\nRunning in the background: `%s`.",
-			jobID, strings.Join(jobsInst.Live(sessionID), ", ")),
+		CallID:  callID,
+		Status:  model.ResultSuccess,
+		Content: fmt.Sprintf("Running in the background, process ID %d. The output will arrive when it ends.", pid),
 	}}
 }
 
-// backgroundStartOutcome renders one background start failure through the
-// single legacy wrapper.
-func backgroundStartOutcome(callID string, err error) harness.ToolOutcome {
-	return toolError(callID, fmt.Errorf("run_command: background start: %w", err))
+// startErrorOutcome classifies one failure that prevented the process from
+// starting: the context's own error is a cancellation, and every other error
+// is the start-failure text.
+func startErrorOutcome(ctx context.Context, callID string, err error) harness.ToolOutcome {
+	if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+		return commandResultOutcome(callID, tool.CancelledResult())
+	}
+	return commandErrorOutcome(callID, tool.StartFailureText(err))
 }
 
-// legacyCompletionText composes one job's terminal completion in the
-// retained legacy form: `completed` for an empty reason, `(No output)` for
-// empty output, and the whole string capped at the job's own
-// max_output_bytes — the same bound capture uses — keeping the longest
-// complete UTF-8 prefix that fits the trailing marker.
-func legacyCompletionText(er jobs.ExitResult) string {
-	reason := er.Reason
-	if reason == "" {
-		reason = "completed"
-	}
-	output := er.Output
-	if output == "" {
-		output = "(No output)"
-	}
-	return truncateCompletionText(
-		fmt.Sprintf("Background process %s (%q) finished: %s, exit code %d.\nOutput:\n%s", er.ID, er.Command, reason, er.ExitCode, output),
-		er.MaxOutputBytes)
-}
-
-// truncateCompletionText caps one rendered completion at the limit in UTF-8
-// bytes, retaining the longest complete-character prefix that fits the
-// trailing marker.
-func truncateCompletionText(text string, limit int) string {
-	const marker = "\n[truncated]"
-	if limit <= 0 || len(text) <= limit {
-		return text
-	}
-	max := limit - len(marker)
-	if max < 0 {
-		max = 0
-	}
-	for max > 0 && text[max]&0xC0 == 0x80 { // back off to a complete-character boundary
-		max--
-	}
-	return text[:max] + marker
+// commandErrorOutcome renders one command's error text as the result content
+// without the diagnostic cap; only the settlement's result bound applies.
+func commandErrorOutcome(callID, text string) harness.ToolOutcome {
+	return harness.ToolOutcome{Result: model.ToolResult{CallID: callID, Status: model.ResultError, Content: text}}
 }
 
 // foregroundOutcome constructs and registers the foreground call's
 // output preview for live reads, publishes its throttled change notices on the
-// Operation scope, and removes it after the runner returns.
-func (t runCommandTool) foregroundOutcome(ctx context.Context, callID, command string, tc ToolContext, timeoutSec int, s toolSettings, spillDir string, env []string) harness.ToolOutcome {
+// Operation scope, and removes it after the command settles.
+func (t runCommandTool) foregroundOutcome(ctx context.Context, callID, command string, tc ToolContext, timeoutSec int, s toolSettings) harness.ToolOutcome {
 	sessionID := tc.AdmittedEntry.SessionID
-	capture := cmdoutput.NewCapture(cmdoutput.Options{
-		Directory:    spillDir,
-		SpillPrefix:  "cmd_output_",
-		MaxBytes:     s.MaxOutputBytes,
-		MaxLineChars: s.ReadLineMaxChars,
-		OnChange: func() {
-			t.toolOutput.publishChanged(tc.Workspace, sessionID, tc.OperationID, callID)
-		},
-	})
+	capture := t.newCapture(tc, callID, s)
 	t.toolOutput.register(sessionID, tc.OperationID, callID, capture.Preview)
 	defer t.toolOutput.remove(sessionID, tc.OperationID, callID)
-	return commandOutcome(ctx, callID, command, tc.Workspace, timeoutSec, capture, env)
+	env, err := commandEnvironment(ctx, tc)
+	if err != nil {
+		capture.Close()
+		return startErrorOutcome(ctx, callID, err)
+	}
+	started, err := tool.StartCommand(ctx, command, tc.Workspace, env, capture)
+	if err != nil {
+		capture.Close()
+		return startErrorOutcome(ctx, callID, err)
+	}
+	result := started.Wait(ctx, timeoutSec)
+	outcome := commandResultOutcome(callID, result)
+	capture.Close()
+	return outcome
 }
 
-// commandOutcome runs one foreground command through the shared
-// runner over the resolved subprocess environment and maps the retained
-// outcomes onto the model-visible result: a
-// completed run settles as success or — for a nonzero exit — the same
-// ExitError output the legacy engine reports as an error; a configured
-// timeout settles as an error result with the retained timeout text; the
-// runner's delivered-cause cancellation settles as an interrupted result with
-// the retained cancellation text. The classification reads the cause the
-// runner flagged on the error, never the context after the runner has settled
-// the real result.
-func commandOutcome(ctx context.Context, callID, command, dir string, timeoutSec int, capture *cmdoutput.Capture, env []string) harness.ToolOutcome {
-	result, err := runForegroundCommandFn(ctx, command, dir, timeoutSec, capture, env)
-	var exitErr *tool.ExitError
-	if errors.As(err, &exitErr) {
-		status := model.ResultError
-		if exitErr.Cancelled {
-			status = model.ResultInterrupted
-		}
-		return harness.ToolOutcome{Result: model.ToolResult{CallID: callID, Status: status, Content: exitErr.Output}}
+// commandResultOutcome maps one command result onto the model-visible result:
+// RanToEnd is success, Cancelled is interrupted, and TimedOut, Killed, and a
+// wait failure without an exit status are errors.
+func commandResultOutcome(callID string, result tool.CommandResult) harness.ToolOutcome {
+	if result.Err != nil {
+		return commandErrorOutcome(callID, result.Text())
 	}
-	if err != nil {
-		return toolError(callID, err)
+	status := model.ResultSuccess
+	switch result.Ending {
+	case tool.Cancelled:
+		status = model.ResultInterrupted
+	case tool.TimedOut, tool.Killed:
+		status = model.ResultError
 	}
-	return harness.ToolOutcome{Result: model.ToolResult{CallID: callID, Status: model.ResultSuccess, Content: result}}
-}
-
-// processTool is the process tool: always available; it maps the retained
-// read/kill/list actions onto the jobs service under the owning session.
-type processTool struct{ jobs jobs.Jobs }
-
-func (t processTool) run(_ context.Context, tc ToolContext, call model.ToolCall) harness.ToolOutcome {
-	args, err := toolargs.Decode(call.Arguments)
-	if err != nil {
-		return toolError(call.ID, err)
-	}
-	action, id, err := tool.ProcessArgs(args)
-	if err != nil {
-		return toolError(call.ID, err)
-	}
-	sessionID := tc.AdmittedEntry.SessionID
-	var output string
-	switch action {
-	case "read":
-		output, err = t.jobs.Read(sessionID, id)
-	case "kill":
-		err = t.jobs.Kill(sessionID, id)
-		output = fmt.Sprintf("Process %s terminated.", id)
-	case "list":
-		output = t.jobs.List(sessionID)
-	}
-	if err != nil {
-		return toolError(call.ID, err)
-	}
-	return harness.ToolOutcome{Result: model.ToolResult{CallID: call.ID, Status: model.ResultSuccess, Content: output}}
+	return harness.ToolOutcome{Result: model.ToolResult{CallID: callID, Status: status, Content: result.Text()}}
 }
 
 // standardToolDeclaration is one owner-constructed standard tool declaration:
@@ -468,7 +421,7 @@ type standardToolDeclaration struct {
 	definition model.ToolDefinition
 }
 
-// standardToolDeclarations returns the five standard tool declarations in
+// standardToolDeclarations returns the four standard tool declarations in
 // declaration order.
 func standardToolDeclarations() []standardToolDeclaration {
 	return []standardToolDeclaration{
@@ -476,17 +429,16 @@ func standardToolDeclarations() []standardToolDeclaration {
 		{id: "write_file", definition: model.ToolDefinition{Name: "write_file", Description: writeFileDescription, Parameters: json.RawMessage(writeFileParameters)}},
 		{id: "edit_file", definition: model.ToolDefinition{Name: "edit_file", Description: editFileDescription, Parameters: json.RawMessage(editFileParameters)}},
 		{id: "run_command", definition: model.ToolDefinition{Name: "run_command", Description: runCommandDescription, Parameters: json.RawMessage(runCommandParameters)}},
-		{id: "process", definition: model.ToolDefinition{Name: "process", Description: processDescription, Parameters: json.RawMessage(processParameters)}},
 	}
 }
 
-// newStandardTools constructs the five standard tool values over the owner
+// newStandardTools constructs the four standard tool values over the owner
 // data root, the jobs service and the owner's live-output registry: the file
-// tools share one state that carries no process dependency, run_command
-// carries the jobs service and registry beside that state, and process
-// carries only the jobs service; no per-Session state is created here and no
-// environment key set is captured — the command paths resolve the live
-// subprocess environment through the ToolContext's call-time producer.
+// tools share one state that carries no process dependency, and run_command
+// carries the jobs service and registry beside that state; no per-Session
+// state is created here and no environment key set is captured — the command
+// paths resolve the live subprocess environment through the ToolContext's
+// call-time producer.
 func newStandardTools(dataDir string, jobsService jobs.Jobs, toolOutput *liveToolOutput) map[string]Tool {
 	inst := &standardTools{dataDir: dataDir}
 	return map[string]Tool{
@@ -494,6 +446,5 @@ func newStandardTools(dataDir string, jobsService jobs.Jobs, toolOutput *liveToo
 		"write_file":  inst.write,
 		"edit_file":   inst.edit,
 		"run_command": (runCommandTool{inst, jobsService, toolOutput}).run,
-		"process":     (processTool{jobsService}).run,
 	}
 }
